@@ -1,14 +1,55 @@
 """SQLite database layer for GOTracker++ with cookie-backed multi-user profiles."""
 
+import copy
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from config import DB_PATH, MINOR_DELAY_SEC, TORONTO_TZ, now_toronto, today_service_date
+from config import (
+    ADVISORY_AI_RETENTION_DAYS,
+    DB_PATH,
+    MINOR_DELAY_SEC,
+    STATION_STALE_DAYS,
+    TORONTO_TZ,
+    now_toronto,
+    today_service_date,
+)
+
+
+def normalize_trip_number(trip_number: str) -> str:
+    """Normalize trip numbers by stripping leading zeros and trailing override letter suffixes."""
+    raw = str(trip_number or "").strip()
+    m = re.match(r"^0*(\d+)[A-Za-z]*$", raw)
+    if m:
+        return m.group(1)
+    return raw.upper()
+
+
+def _has_override_suffix(trip_number: str) -> bool:
+    """Return True if a numeric trip number carries a dispatch override suffix (e.g. '9017Q')."""
+    raw = str(trip_number or "").strip()
+    return bool(re.match(r"^0*\d+[A-Za-z]+$", raw))
+
+
+def hash_advisory_text(text: str) -> str:
+    """Return a deterministic SHA-256 hash of whitespace-normalized advisory text."""
+    norm = " ".join(str(text or "").split())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=TORONTO_TZ)
+    except Exception:
+        return None
 
 
 def _default_settings() -> dict[str, Any]:
@@ -47,6 +88,7 @@ def _default_settings() -> dict[str, Any]:
             "delay_change_step_min": 3,
             "cancelled": True,
             "short_train": True,
+            "severe_advisory": True,
             "lead_window_min": 90,
         },
         "channels": {
@@ -261,6 +303,66 @@ class Database:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (corridor, station_code)
                 );
+
+                CREATE TABLE IF NOT EXISTS site_notices (
+                    code TEXT NOT NULL,
+                    notice_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    messages_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (code, notice_type)
+                );
+
+                CREATE TABLE IF NOT EXISTS advisory_interpretations (
+                    msg_hash TEXT PRIMARY KEY,
+                    raw_text TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    affected_corridors_json TEXT NOT NULL DEFAULT '[]',
+                    affected_stations_json TEXT NOT NULL DEFAULT '[]',
+                    suspended_stations_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL,
+                    action_needed TEXT NOT NULL DEFAULT '',
+                    model_used TEXT NOT NULL,
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS advisory_history (
+                    service_date TEXT NOT NULL,
+                    msg_hash TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'service_adjustment',
+                    severity TEXT NOT NULL DEFAULT 'info',
+                    affected_corridors_json TEXT NOT NULL DEFAULT '[]',
+                    affected_stations_json TEXT NOT NULL DEFAULT '[]',
+                    suspended_stations_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT '',
+                    action_needed TEXT NOT NULL DEFAULT '',
+                    model_used TEXT NOT NULL DEFAULT 'raw',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    PRIMARY KEY (service_date, msg_hash)
+                );
+                CREATE INDEX IF NOT EXISTS idx_adv_hist_date
+                    ON advisory_history (service_date DESC, severity);
+                DELETE FROM advisory_interpretations
+                WHERE model_used = 'local_filter' AND length(raw_text) > 180;
+                UPDATE advisory_interpretations
+                SET suspended_stations_json = '[]'
+                WHERE suspended_stations_json = '["UN"]'
+                  AND lower(raw_text) LIKE '%to union%'
+                  AND lower(raw_text) NOT LIKE '%at union%'
+                  AND lower(raw_text) NOT LIKE '%from union%';
+                UPDATE advisory_history
+                SET suspended_stations_json = '[]'
+                WHERE suspended_stations_json = '["UN"]'
+                  AND lower(raw_text) LIKE '%to union%'
+                  AND lower(raw_text) NOT LIKE '%at union%'
+                  AND lower(raw_text) NOT LIKE '%from union%';
                 """
             )
 
@@ -269,6 +371,43 @@ class Database:
             if "user_id" not in ps_cols:
                 conn.execute("ALTER TABLE push_subscriptions ADD COLUMN user_id TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions (user_id)")
+
+            sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "last_ip" not in sess_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN last_ip TEXT")
+            if "client_info_json" not in sess_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN client_info_json TEXT")
+
+            usr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            for col in (
+                "first_ip",
+                "first_user_agent",
+                "first_client_info_json",
+                "last_ip",
+                "last_user_agent",
+                "last_client_info_json",
+            ):
+                if col not in usr_cols:
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS client_errors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    user_id TEXT,
+                    ip TEXT,
+                    user_agent TEXT,
+                    kind TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    source TEXT,
+                    stack TEXT
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_client_errors_created ON client_errors (created_at DESC)"
+            )
 
             ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
             if "user_id" not in ev_cols:
@@ -365,6 +504,154 @@ class Database:
                             (legacy_id,),
                         )
 
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS station_history (
+                    corridor TEXT NOT NULL,
+                    station_code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    atls_id INTEGER,
+                    latitude REAL,
+                    longitude REAL,
+                    stop_order INTEGER NOT NULL DEFAULT 999,
+                    has_bus INTEGER NOT NULL DEFAULT 0,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    PRIMARY KEY (corridor, station_code)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS bus_trip_stops (
+                    service_date TEXT NOT NULL,
+                    corridor TEXT NOT NULL,
+                    bus_route TEXT NOT NULL,
+                    trip_id TEXT NOT NULL,
+                    trip_number TEXT NOT NULL,
+                    headsign TEXT NOT NULL DEFAULT '',
+                    station_code TEXT NOT NULL,
+                    stop_sequence INTEGER NOT NULL,
+                    departure_time TEXT NOT NULL,
+                    PRIMARY KEY (service_date, trip_id, station_code)
+                );
+                CREATE INDEX IF NOT EXISTS idx_bus_stops_station
+                    ON bus_trip_stops (service_date, station_code, trip_id);
+
+                CREATE TABLE IF NOT EXISTS rail_trip_stops (
+                    service_date TEXT NOT NULL,
+                    corridor TEXT NOT NULL,
+                    trip_id TEXT NOT NULL,
+                    trip_number TEXT NOT NULL,
+                    headsign TEXT NOT NULL DEFAULT '',
+                    station_code TEXT NOT NULL,
+                    stop_sequence INTEGER NOT NULL,
+                    departure_time TEXT NOT NULL,
+                    PRIMARY KEY (service_date, trip_id, station_code)
+                );
+                CREATE INDEX IF NOT EXISTS idx_rail_stops_station
+                    ON rail_trip_stops (service_date, station_code, trip_id);
+
+                CREATE TABLE IF NOT EXISTS superseded_rail_trips (
+                    service_date TEXT NOT NULL,
+                    trip_number TEXT NOT NULL,
+                    origin_code TEXT NOT NULL,
+                    dest_code TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (service_date, trip_number, origin_code, dest_code)
+                );
+                """
+            )
+            if not conn.execute("SELECT 1 FROM app_meta WHERE key = 'short_turn_cleanup_v1'").fetchone():
+                now_iso = now_toronto().isoformat()
+                bad_rows = conn.execute(
+                    """
+                    SELECT service_date, trip_number, origin_code, dest_code, stops_json
+                    FROM live_departures
+                    WHERE origin_code != 'UN' AND dest_code = 'UN'
+                    """
+                ).fetchall()
+                for r in bad_rows:
+                    try:
+                        stops = json.loads(r["stops_json"] or "[]")
+                    except Exception:
+                        stops = []
+                    codes = {s.get("code") for s in stops if isinstance(s, dict) and s.get("code")}
+                    if codes and "UN" not in codes:
+                        raw_t = str(r["trip_number"])
+                        for t_key in dict.fromkeys((raw_t, normalize_trip_number(raw_t))):
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO superseded_rail_trips (
+                                    service_date, trip_number, origin_code, dest_code, reason, updated_at
+                                )
+                                VALUES (?, ?, ?, ?, 'short_turn', ?)
+                                """,
+                                (r["service_date"], t_key, r["origin_code"], r["dest_code"], now_iso),
+                            )
+                        conn.execute(
+                            """
+                            DELETE FROM live_departures
+                            WHERE service_date = ? AND trip_number = ? AND origin_code = ? AND dest_code = ?
+                            """,
+                            (r["service_date"], raw_t, r["origin_code"], r["dest_code"]),
+                        )
+                conn.execute(
+                    "INSERT INTO app_meta (key, value) VALUES ('short_turn_cleanup_v1', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (now_iso,),
+                )
+            if conn.execute("SELECT COUNT(*) FROM station_history").fetchone()[0] == 0:
+                self._seed_station_history(conn)
+
+            adv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(advisory_interpretations)").fetchall()}
+            if "suspended_stations_json" not in adv_cols:
+                conn.execute(
+                    "ALTER TABLE advisory_interpretations ADD COLUMN suspended_stations_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "sources_json" not in adv_cols:
+                conn.execute(
+                    "ALTER TABLE advisory_interpretations ADD COLUMN sources_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "seen_count" not in adv_cols:
+                conn.execute(
+                    "ALTER TABLE advisory_interpretations ADD COLUMN seen_count INTEGER NOT NULL DEFAULT 1"
+                )
+
+            # One-time invalidation when advisory prompt categories/fields expand
+            adv_ver = conn.execute("SELECT value FROM app_meta WHERE key = 'advisory_schema_v'").fetchone()
+            if not adv_ver or adv_ver["value"] != "3":
+                conn.execute("DELETE FROM advisory_interpretations WHERE model_used != 'local_filter'")
+                conn.execute(
+                    """
+                    INSERT INTO app_meta (key, value) VALUES ('advisory_schema_v', '3')
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """
+                )
+
+    def get_meta(self, key: str) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
     # ---- Users & Cookie Sessions ----
     def create_user(
         self,
@@ -418,22 +705,43 @@ class Database:
             conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (clean, user_id))
         return self.get_user(user_id)
 
-    def create_session(self, user_id: str, user_agent: str = "", ttl_days: int = 365) -> str:
+    def create_session(
+        self,
+        user_id: str,
+        user_agent: str = "",
+        ip: str | None = None,
+        ttl_days: int = 365,
+    ) -> str:
         raw = secrets.token_urlsafe(32)
         thash = hash_token(raw)
         now = now_toronto()
+        now_iso = now.isoformat()
         exp = now + timedelta(days=ttl_days)
+        clean_ip = (ip or "").strip()[:64] or None
+        clean_ua = (user_agent or "").strip()[:240] or None
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO sessions (token_hash, user_id, created_at, last_used_at, expires_at, user_agent)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sessions (token_hash, user_id, created_at, last_used_at, expires_at, user_agent, last_ip)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (thash, user_id, now.isoformat(), now.isoformat(), exp.isoformat(), user_agent[:240]),
+                (thash, user_id, now_iso, now_iso, exp.isoformat(), clean_ua or "", clean_ip),
+            )
+            conn.execute(
+                """
+                UPDATE users
+                SET last_seen_at = ?,
+                    first_ip = COALESCE(first_ip, ?),
+                    first_user_agent = COALESCE(first_user_agent, ?),
+                    last_ip = COALESCE(?, last_ip),
+                    last_user_agent = COALESCE(?, last_user_agent)
+                WHERE id = ?
+                """,
+                (now_iso, clean_ip, clean_ua, clean_ip, clean_ua, user_id),
             )
         return raw
 
-    def resolve_session(self, raw_token: str | None) -> dict[str, Any] | None:
+    def resolve_session(self, raw_token: str | None, ip: str | None = None) -> dict[str, Any] | None:
         if not raw_token:
             return None
         thash = hash_token(raw_token)
@@ -441,7 +749,7 @@ class Database:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT u.*, s.expires_at FROM sessions s
+                SELECT u.*, s.expires_at, s.user_agent AS session_ua FROM sessions s
                 JOIN users u ON u.id = s.user_id
                 WHERE s.token_hash = ?
                 """,
@@ -460,11 +768,106 @@ class Database:
                 return None
 
             now_iso = now.isoformat()
-            conn.execute("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?", (now_iso, thash))
-            conn.execute("UPDATE users SET last_seen_at = ? WHERE id = ?", (now_iso, row["id"]))
+            clean_ip = (ip or "").strip()[:64] or None
+            clean_ua = (row["session_ua"] or "").strip()[:240] or None
+            if clean_ip:
+                conn.execute(
+                    "UPDATE sessions SET last_used_at = ?, last_ip = ? WHERE token_hash = ?",
+                    (now_iso, clean_ip, thash),
+                )
+            else:
+                conn.execute("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?", (now_iso, thash))
+            conn.execute(
+                """
+                UPDATE users
+                SET last_seen_at = ?,
+                    first_ip = COALESCE(first_ip, ?),
+                    first_user_agent = COALESCE(first_user_agent, ?),
+                    last_ip = COALESCE(?, last_ip),
+                    last_user_agent = COALESCE(?, last_user_agent)
+                WHERE id = ?
+                """,
+                (now_iso, clean_ip, clean_ua, clean_ip, clean_ua, row["id"]),
+            )
             user = dict(row)
             user.pop("expires_at", None)
+            user.pop("session_ua", None)
             return user
+
+    def update_session_client_info(self, token_hash: str | None, client_info: dict[str, Any]) -> None:
+        if not token_hash:
+            return
+        payload = json.dumps(client_info)[:1024]
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT user_id FROM sessions WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE sessions SET client_info_json = ? WHERE token_hash = ?",
+                (payload, token_hash),
+            )
+            if row:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET first_client_info_json = COALESCE(first_client_info_json, ?),
+                        last_client_info_json = ?
+                    WHERE id = ?
+                    """,
+                    (payload, payload, row["user_id"]),
+                )
+
+    def record_client_error(
+        self,
+        *,
+        user_id: str | None,
+        ip: str | None,
+        user_agent: str,
+        kind: str,
+        message: str,
+        source: str = "",
+        stack: str = "",
+    ) -> None:
+        now_iso = now_toronto().isoformat()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO client_errors (created_at, user_id, ip, user_agent, kind, message, source, stack)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_iso,
+                    user_id,
+                    (ip or "").strip()[:64] or None,
+                    (user_agent or "")[:240],
+                    (kind or "error")[:32],
+                    (message or "")[:500],
+                    (source or "")[:240],
+                    (stack or "")[:2000],
+                ),
+            )
+
+    def list_client_errors(self, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit or 50), 200))
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ce.id, ce.created_at, ce.user_id, u.display_name, ce.ip,
+                       ce.user_agent, ce.kind, ce.message, ce.source, ce.stack
+                FROM client_errors ce
+                LEFT JOIN users u ON u.id = ce.user_id
+                ORDER BY ce.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def clear_client_errors(self) -> int:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM client_errors")
+            return int(cur.rowcount or 0)
 
     def revoke_session(self, raw_token: str | None) -> None:
         if not raw_token:
@@ -542,7 +945,185 @@ class Database:
                 return None
             return row["user_id"]
 
-    # ---- Catalog ----
+    # ---- Catalog & Historical Stations ----
+    def _seed_station_history(self, conn: sqlite3.Connection) -> None:
+        """One-time backfill of station_history from catalog_cache, trip_snapshots, and live_departures."""
+        cat_row = conn.execute("SELECT payload_json, updated_at FROM catalog_cache WHERE id = 1").fetchone()
+        if cat_row:
+            try:
+                self._upsert_station_history(conn, json.loads(cat_row["payload_json"]), cat_row["updated_at"])
+            except Exception:
+                pass
+
+        cutoff_dt = now_toronto() - timedelta(days=STATION_STALE_DAYS)
+
+        def _seed_code(corridor: str, code: str, first_ts: str, last_ts: str) -> None:
+            if not corridor or not code:
+                return
+            last_dt = _parse_iso_dt(last_ts)
+            if not last_dt or last_dt < cutoff_dt:
+                return
+            conn.execute(
+                """
+                INSERT INTO station_history (
+                    corridor, station_code, name, stop_order, has_bus, first_seen_at, last_seen_at
+                )
+                VALUES (?, ?, ?, 999, 0, ?, ?)
+                ON CONFLICT(corridor, station_code) DO UPDATE SET
+                    first_seen_at = MIN(station_history.first_seen_at, excluded.first_seen_at),
+                    last_seen_at = MAX(station_history.last_seen_at, excluded.last_seen_at)
+                """,
+                (corridor, code, code, first_ts or last_ts, last_ts),
+            )
+
+        for r in conn.execute(
+            """
+            SELECT corridor, station_code, MIN(captured_at) AS first_ts,
+                   MAX(COALESCE(last_seen_at, captured_at)) AS last_ts
+            FROM trip_snapshots
+            WHERE corridor != '' AND station_code != ''
+            GROUP BY corridor, station_code
+            """
+        ).fetchall():
+            _seed_code(r["corridor"], r["station_code"], r["first_ts"], r["last_ts"])
+
+        for col in ("origin_code", "dest_code"):
+            for r in conn.execute(
+                f"""
+                SELECT corridor, {col} AS station_code, MIN(updated_at) AS first_ts, MAX(updated_at) AS last_ts
+                FROM live_departures
+                WHERE corridor != '' AND {col} != ''
+                GROUP BY corridor, {col}
+                """
+            ).fetchall():
+                _seed_code(r["corridor"], r["station_code"], r["first_ts"], r["last_ts"])
+
+    def _upsert_station_history(self, conn: sqlite3.Connection, payload: dict[str, Any], seen_at: str) -> None:
+        """Record all currently serviced corridor/station pairs in station_history."""
+        rows: list[tuple[Any, ...]] = []
+        for corr in payload.get("corridors") or []:
+            c_code = corr.get("code")
+            if not c_code:
+                continue
+            for stop in corr.get("stops") or []:
+                s_code = stop.get("code")
+                if not s_code:
+                    continue
+                rows.append(
+                    (
+                        c_code,
+                        s_code,
+                        stop.get("name") or s_code,
+                        stop.get("atlsId"),
+                        stop.get("latitude"),
+                        stop.get("longitude"),
+                        int(stop.get("stopOrder", 999)),
+                        1 if stop.get("hasBus") else 0,
+                        seen_at,
+                        seen_at,
+                    )
+                )
+        if not rows:
+            return
+        conn.executemany(
+            """
+            INSERT INTO station_history (
+                corridor, station_code, name, atls_id, latitude, longitude,
+                stop_order, has_bus, first_seen_at, last_seen_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(corridor, station_code) DO UPDATE SET
+                name = excluded.name,
+                atls_id = COALESCE(excluded.atls_id, station_history.atls_id),
+                latitude = COALESCE(excluded.latitude, station_history.latitude),
+                longitude = COALESCE(excluded.longitude, station_history.longitude),
+                stop_order = excluded.stop_order,
+                has_bus = excluded.has_bus,
+                last_seen_at = MAX(station_history.last_seen_at, excluded.last_seen_at)
+            """,
+            rows,
+        )
+
+    def _enrich_catalog_with_history(
+        self,
+        conn: sqlite3.Connection,
+        payload: dict[str, Any] | None,
+        max_stale_days: int = STATION_STALE_DAYS,
+    ) -> dict[str, Any] | None:
+        """Merge recently-seen historical stations (seen within max_stale_days) into catalog."""
+        if not payload:
+            return None
+        out = copy.deepcopy(payload)
+        corridors_by_code = {c.get("code"): c for c in (out.get("corridors") or []) if c.get("code")}
+        stations_map = out.setdefault("stations", {})
+        cutoff_dt = now_toronto() - timedelta(days=max_stale_days)
+
+        dirty_corridors: set[str] = set()
+        for r in conn.execute(
+            """
+            SELECT corridor, station_code, name, atls_id, latitude, longitude,
+                   stop_order, has_bus, last_seen_at
+            FROM station_history
+            """
+        ).fetchall():
+            last_dt = _parse_iso_dt(r["last_seen_at"])
+            if not last_dt or last_dt < cutoff_dt:
+                continue
+            c_code = r["corridor"]
+            s_code = r["station_code"]
+            corr_obj = corridors_by_code.get(c_code)
+            if not corr_obj:
+                continue
+
+            stops = corr_obj.setdefault("stops", [])
+            if not any(s.get("code") == s_code for s in stops):
+                stops.append(
+                    {
+                        "code": s_code,
+                        "name": r["name"] or s_code,
+                        "atlsId": r["atls_id"],
+                        "latitude": r["latitude"],
+                        "longitude": r["longitude"],
+                        "stopOrder": int(r["stop_order"] if r["stop_order"] is not None else 999),
+                        "hasBus": bool(r["has_bus"]),
+                        "historical": True,
+                    }
+                )
+                dirty_corridors.add(c_code)
+
+            if s_code not in stations_map:
+                stations_map[s_code] = {
+                    "code": s_code,
+                    "name": r["name"] or s_code,
+                    "atlsId": r["atls_id"],
+                    "latitude": r["latitude"],
+                    "longitude": r["longitude"],
+                    "corridors": [c_code],
+                    "hasBus": bool(r["has_bus"]),
+                    "historical": True,
+                }
+            else:
+                st_corrs = stations_map[s_code].setdefault("corridors", [])
+                if c_code not in st_corrs:
+                    st_corrs.append(c_code)
+
+        for c_code in dirty_corridors:
+            corridors_by_code[c_code]["stops"].sort(
+                key=lambda s: (s.get("stopOrder", 999), s.get("name", ""))
+            )
+
+        return out
+
+    def enrich_catalog_with_history(
+        self,
+        payload: dict[str, Any] | None,
+        max_stale_days: int = STATION_STALE_DAYS,
+    ) -> dict[str, Any] | None:
+        if not payload:
+            return None
+        with self.connect() as conn:
+            return self._enrich_catalog_with_history(conn, payload, max_stale_days=max_stale_days)
+
     def get_catalog(self) -> tuple[dict[str, Any] | None, str | None]:
         with self.connect() as conn:
             row = conn.execute(
@@ -550,7 +1131,8 @@ class Database:
             ).fetchone()
             if not row:
                 return None, None
-            return json.loads(row["payload_json"]), row["updated_at"]
+            enriched = self._enrich_catalog_with_history(conn, json.loads(row["payload_json"]))
+            return enriched, row["updated_at"]
 
     def save_catalog(self, payload: dict[str, Any]) -> None:
         now_iso = now_toronto().isoformat()
@@ -565,6 +1147,51 @@ class Database:
                 """,
                 (json.dumps(payload), now_iso),
             )
+            self._upsert_station_history(conn, payload, now_iso)
+
+    def seed_gtfs_stations(self, stops: list[dict[str, Any]]) -> int:
+        """Insert/enrich station_history from GTFS without overwriting gotracker names or timestamps."""
+        if not stops:
+            return 0
+        now_iso = now_toronto().isoformat()
+        changed = 0
+        with self.connect() as conn:
+            for st in stops:
+                corr = st.get("corridor")
+                code = st.get("station_code")
+                name = st.get("name") or code
+                lat = st.get("latitude")
+                lon = st.get("longitude")
+                if not corr or not code:
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO station_history (
+                        corridor, station_code, name, latitude, longitude,
+                        stop_order, has_bus, first_seen_at, last_seen_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 999, 0, ?, ?)
+                    ON CONFLICT(corridor, station_code) DO UPDATE SET
+                        name = CASE
+                            WHEN station_history.name = station_history.station_code THEN excluded.name
+                            ELSE station_history.name
+                        END,
+                        latitude = COALESCE(station_history.latitude, excluded.latitude),
+                        longitude = COALESCE(station_history.longitude, excluded.longitude)
+                    WHERE station_history.name = station_history.station_code
+                       OR (station_history.latitude IS NULL AND excluded.latitude IS NOT NULL)
+                    """,
+                    (corr, code, name, lat, lon, now_iso, now_iso),
+                )
+                changed += int(cur.rowcount or 0)
+            conn.execute(
+                """
+                INSERT INTO app_meta (key, value) VALUES ('gtfs_seeded_at', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (now_iso,),
+            )
+        return changed
 
     # ---- Per-User Settings ----
     def _merge_user_settings_rows(self, rows: list[sqlite3.Row]) -> dict[str, Any]:
@@ -805,6 +1432,229 @@ class Database:
                 out.append(d)
             return out
 
+    def save_bus_schedules(self, service_date: str, rows: list[dict[str, Any]]) -> int:
+        """Replace cached daily bus stop schedules for service_date and record metadata."""
+        _, b_count = self.save_daily_schedules(service_date, None, rows)
+        return b_count
+
+    def save_daily_schedules(
+        self,
+        service_date: str,
+        rail_rows: list[dict[str, Any]] | None,
+        bus_rows: list[dict[str, Any]] | None,
+    ) -> tuple[int, int]:
+        """Replace cached daily GTFS rail and bus stop schedules for service_date."""
+        r_count = 0
+        b_count = 0
+        with self.connect() as conn:
+            if rail_rows is not None:
+                conn.execute("DELETE FROM rail_trip_stops WHERE service_date != ?", (service_date,))
+                conn.execute("DELETE FROM rail_trip_stops WHERE service_date = ?", (service_date,))
+                if rail_rows:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO rail_trip_stops (
+                            service_date, corridor, trip_id, trip_number,
+                            headsign, station_code, stop_sequence, departure_time
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                r["service_date"],
+                                r["corridor"],
+                                r["trip_id"],
+                                r["trip_number"],
+                                r.get("headsign", ""),
+                                r["station_code"],
+                                int(r["stop_sequence"]),
+                                r["departure_time"],
+                            )
+                            for r in rail_rows
+                        ],
+                    )
+                r_count = len(rail_rows)
+                conn.execute(
+                    """
+                    INSERT INTO app_meta (key, value) VALUES ('rail_schedule_date', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (service_date,),
+                )
+            if bus_rows is not None:
+                conn.execute("DELETE FROM bus_trip_stops WHERE service_date != ?", (service_date,))
+                conn.execute("DELETE FROM bus_trip_stops WHERE service_date = ?", (service_date,))
+                if bus_rows:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO bus_trip_stops (
+                            service_date, corridor, bus_route, trip_id, trip_number,
+                            headsign, station_code, stop_sequence, departure_time
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                r["service_date"],
+                                r["corridor"],
+                                r["bus_route"],
+                                r["trip_id"],
+                                r["trip_number"],
+                                r.get("headsign", ""),
+                                r["station_code"],
+                                int(r["stop_sequence"]),
+                                r["departure_time"],
+                            )
+                            for r in bus_rows
+                        ],
+                    )
+                b_count = len(bus_rows)
+                conn.execute(
+                    """
+                    INSERT INTO app_meta (key, value) VALUES ('bus_schedule_date', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (service_date,),
+                )
+        return r_count, b_count
+
+    def _query_gtfs_departures_for_route(
+        self,
+        conn: sqlite3.Connection,
+        route: dict[str, Any],
+        sdate: str,
+        mode: str,
+        skip_keys: set[tuple[str, str, str]] | None = None,
+        override_windows: list[tuple[str, str, str, datetime]] | None = None,
+    ) -> list[dict[str, Any]]:
+        h_code = route.get("home_station", "AG")
+        d_code = route.get("dest_station", "UN")
+        is_bus = mode == "bus"
+        table = "bus_trip_stops" if is_bus else "rail_trip_stops"
+        extra_col = "a.bus_route," if is_bus else "'' AS bus_route,"
+        rows = conn.execute(
+            f"""
+            SELECT a.service_date, a.corridor, {extra_col} a.trip_id, a.trip_number,
+                   a.headsign, a.station_code AS origin_code, b.station_code AS dest_code,
+                   a.departure_time AS scheduled_time, b.departure_time AS arrival_time
+            FROM {table} a
+            JOIN {table} b
+              ON a.service_date = b.service_date
+             AND a.trip_id = b.trip_id
+             AND a.stop_sequence < b.stop_sequence
+            WHERE a.service_date = ?
+              AND ((a.station_code = ? AND b.station_code = ?)
+                OR (a.station_code = ? AND b.station_code = ?))
+            ORDER BY a.departure_time ASC, a.trip_number ASC
+            """,
+            (sdate, h_code, d_code, d_code, h_code),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        skip_set: set[tuple[str, str, str]] = set(skip_keys or ())
+        seen: set[tuple[str, str, str]] = set()
+        for r in rows:
+            orig = r["origin_code"]
+            dest = r["dest_code"]
+            raw_num = str(r["trip_number"])
+            key = (raw_num, orig, dest)
+            norm_key = (normalize_trip_number(raw_num), orig, dest)
+            if key in seen or key in skip_set or (not is_bus and norm_key in skip_set):
+                continue
+            if not is_bus and override_windows:
+                gtfs_dt = _parse_iso_dt(r["scheduled_time"])
+                if gtfs_dt and any(
+                    corr == r["corridor"]
+                    and o_orig == orig
+                    and o_dest == dest
+                    and abs((gtfs_dt - ov_dt).total_seconds()) <= 180
+                    for corr, o_orig, o_dest, ov_dt in override_windows
+                ):
+                    continue
+            seen.add(key)
+            out.append(
+                {
+                    "service_date": r["service_date"],
+                    "trip_number": str(r["trip_number"]),
+                    "origin_code": orig,
+                    "dest_code": dest,
+                    "corridor": r["corridor"],
+                    "mode": mode,
+                    "is_live": False,
+                    "bus_route": r["bus_route"],
+                    "headsign": r["headsign"],
+                    "scheduled_time": r["scheduled_time"],
+                    "predicted_time": r["scheduled_time"],
+                    "arrival_time": r["arrival_time"],
+                    "delay_sec": 0,
+                    "platform": ("USBT" if orig == "UN" else "Bus") if is_bus else "-",
+                    "sch_track": "",
+                    "info_status": "Scheduled",
+                    "is_cancelled": False,
+                    "is_express": False,
+                    "coach_count": None,
+                    "scheduled_coach_count": None,
+                    "stops": [],
+                    "remarks": [],
+                    "first_platform_at": None,
+                    "platform_changes": 0,
+                    "updated_at": r["scheduled_time"],
+                    "direction": "home_to_dest" if (orig == h_code and dest == d_code) else "dest_to_home",
+                }
+            )
+        return out
+
+    def get_scheduled_rail_trip_detail(
+        self,
+        trip_number: str,
+        stations_by_code: dict[str, dict[str, Any]] | None = None,
+        service_date: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return GTFS scheduled stop list for a rail trip when upstream trip detail is unavailable."""
+        sdate = service_date or today_service_date()
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT corridor, headsign, station_code, stop_sequence, departure_time
+                FROM rail_trip_stops
+                WHERE service_date = ? AND trip_number = ?
+                ORDER BY stop_sequence ASC
+                """,
+                (sdate, str(trip_number)),
+            ).fetchall()
+            if not rows:
+                return None
+            stops = []
+            for r in rows:
+                dt = _parse_iso_dt(r["departure_time"])
+                hhmm = dt.strftime("%H:%M") if dt else ""
+                code = r["station_code"]
+                name = ((stations_by_code or {}).get(code) or {}).get("name") or code
+                stops.append(
+                    {
+                        "order": r["stop_sequence"],
+                        "id": None,
+                        "code": code,
+                        "name": name,
+                        "schArrival": hhmm,
+                        "schDeparture": hhmm,
+                        "schTrack": "",
+                        "actualTime": "",
+                        "engineId": None,
+                        "isStopping": True,
+                        "isCancelled": False,
+                        "isOverride": False,
+                        "completeInfo": None,
+                    }
+                )
+            return {
+                "tripNumber": str(trip_number),
+                "tripName": rows[0]["headsign"] or f"Train {trip_number}",
+                "updateTime": None,
+                "engineId": None,
+                "is_live": False,
+                "stops": stops,
+            }
+
     def get_live_departures_for_route(
         self,
         route: dict[str, Any],
@@ -824,8 +1674,12 @@ class Database:
                 (sdate, h_code, d_code, d_code, h_code),
             ).fetchall()
             out = []
+            live_keys: set[tuple[str, str, str]] = set()
+            override_windows: list[tuple[str, str, str, datetime]] = []
             for r in rows:
                 d = dict(r)
+                d["mode"] = "rail"
+                d["is_live"] = True
                 d["stops"] = json.loads(d.pop("stops_json") or "[]")
                 d["remarks"] = json.loads(d.pop("remarks_json") or "[]")
                 d["is_cancelled"] = bool(d["is_cancelled"])
@@ -835,7 +1689,41 @@ class Database:
                     if (d["origin_code"] == h_code and d["dest_code"] == d_code)
                     else "dest_to_home"
                 )
+                raw_num = str(d["trip_number"])
+                live_keys.add((raw_num, d["origin_code"], d["dest_code"]))
+                live_keys.add((normalize_trip_number(raw_num), d["origin_code"], d["dest_code"]))
+                if _has_override_suffix(raw_num):
+                    ov_dt = _parse_iso_dt(d.get("scheduled_time"))
+                    if ov_dt is not None:
+                        override_windows.append((d.get("corridor") or "", d["origin_code"], d["dest_code"], ov_dt))
                 out.append(d)
+
+            sup_rows = conn.execute(
+                """
+                SELECT trip_number, origin_code, dest_code
+                FROM superseded_rail_trips
+                WHERE service_date = ?
+                  AND ((origin_code = ? AND dest_code = ?) OR (origin_code = ? AND dest_code = ?))
+                """,
+                (sdate, h_code, d_code, d_code, h_code),
+            ).fetchall()
+            for sr in sup_rows:
+                raw_num = str(sr["trip_number"])
+                live_keys.add((raw_num, sr["origin_code"], sr["dest_code"]))
+                live_keys.add((normalize_trip_number(raw_num), sr["origin_code"], sr["dest_code"]))
+
+            out.extend(
+                self._query_gtfs_departures_for_route(
+                    conn,
+                    route,
+                    sdate,
+                    "rail",
+                    skip_keys=live_keys,
+                    override_windows=override_windows,
+                )
+            )
+            out.extend(self._query_gtfs_departures_for_route(conn, route, sdate, "bus"))
+            out.sort(key=lambda x: (x.get("scheduled_time") or "", str(x.get("trip_number") or "")))
             return out
 
     def upsert_live_departure(self, row: dict[str, Any]) -> None:
@@ -895,11 +1783,64 @@ class Database:
                     now_iso,
                 ),
             )
+            raw_num = str(row["trip_number"])
+            for t_key in dict.fromkeys((raw_num, normalize_trip_number(raw_num))):
+                conn.execute(
+                    """
+                    DELETE FROM superseded_rail_trips
+                    WHERE service_date = ? AND trip_number = ? AND origin_code = ? AND dest_code = ?
+                    """,
+                    (row["service_date"], t_key, row["origin_code"], row["dest_code"]),
+                )
+
+    def mark_superseded_rail_trips(
+        self,
+        service_date: str,
+        entries: list[tuple[str, str, str, str]],
+    ) -> None:
+        """Record short-turned or override-superseded legs and remove bogus matching live legs."""
+        if not entries:
+            return
+        now_iso = now_toronto().isoformat()
+        seen_entries: set[tuple[str, str, str, str]] = set()
+        with self.connect() as conn:
+            for raw_trip, orig, dest, reason in entries:
+                raw_t = str(raw_trip or "").strip()
+                if not raw_t or not orig or not dest:
+                    continue
+                k = (raw_t, orig, dest, reason)
+                if k in seen_entries:
+                    continue
+                seen_entries.add(k)
+                conn.execute(
+                    """
+                    DELETE FROM live_departures
+                    WHERE service_date = ? AND trip_number = ? AND origin_code = ? AND dest_code = ?
+                    """,
+                    (service_date, raw_t, orig, dest),
+                )
+                for t_key in dict.fromkeys((raw_t, normalize_trip_number(raw_t))):
+                    conn.execute(
+                        """
+                        INSERT INTO superseded_rail_trips (
+                            service_date, trip_number, origin_code, dest_code, reason, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(service_date, trip_number, origin_code, dest_code) DO UPDATE SET
+                            reason = excluded.reason,
+                            updated_at = excluded.updated_at
+                        """,
+                        (service_date, t_key, orig, dest, reason, now_iso),
+                    )
 
     def prune_stale_live_departures(self, keep_since_date: str) -> None:
         with self.connect() as conn:
             conn.execute(
                 "DELETE FROM live_departures WHERE service_date < ?",
+                (keep_since_date,),
+            )
+            conn.execute(
+                "DELETE FROM superseded_rail_trips WHERE service_date < ?",
                 (keep_since_date,),
             )
 
@@ -927,6 +1868,299 @@ class Database:
             if not row:
                 return []
             return json.loads(row["messages_json"])
+
+    def save_site_notices(self, items: list[dict[str, Any]]) -> None:
+        now_iso = now_toronto().isoformat()
+        with self.connect() as conn:
+            conn.execute("DELETE FROM site_notices")
+            if items:
+                conn.executemany(
+                    """
+                    INSERT INTO site_notices (code, notice_type, title, messages_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            str(it["code"]).upper(),
+                            str(it.get("notice_type") or "station"),
+                            str(it.get("title") or it["code"]),
+                            json.dumps(list(it.get("messages") or [])),
+                            now_iso,
+                        )
+                        for it in items
+                    ],
+                )
+            conn.execute(
+                """
+                INSERT INTO app_meta (key, value) VALUES ('site_notices_updated_at', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (now_iso,),
+            )
+
+    def get_site_notices_for_codes(self, codes: list[str] | set[str]) -> list[str]:
+        norm_codes = sorted({str(c).strip().upper() for c in (codes or []) if c})
+        if not norm_codes:
+            return []
+        placeholders = ",".join("?" for _ in norm_codes)
+        out: list[str] = []
+        seen: set[str] = set()
+        with self.connect() as conn:
+            for r in conn.execute(
+                f"SELECT messages_json FROM site_notices WHERE code IN ({placeholders})",
+                tuple(norm_codes),
+            ).fetchall():
+                for msg in json.loads(r["messages_json"] or "[]"):
+                    if msg not in seen:
+                        seen.add(msg)
+                        out.append(msg)
+        return out
+
+    # ---- AI Advisory Interpretations ----
+    def get_advisory_interpretations(self, messages: list[str]) -> dict[str, dict[str, Any]]:
+        """Read-only lookup of cached advisory interpretations keyed by msg_hash."""
+        hashes = list({hash_advisory_text(m) for m in messages if str(m or "").strip()})
+        if not hashes:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with self.connect() as conn:
+            for i in range(0, len(hashes), 200):
+                chunk = hashes[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"""
+                    SELECT msg_hash, raw_text, category, severity,
+                           affected_corridors_json, affected_stations_json,
+                           suspended_stations_json,
+                           summary, action_needed, model_used, created_at, last_seen_at
+                    FROM advisory_interpretations
+                    WHERE msg_hash IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                ).fetchall():
+                    out[r["msg_hash"]] = {
+                        "msg_hash": r["msg_hash"],
+                        "raw_text": r["raw_text"],
+                        "category": r["category"],
+                        "severity": r["severity"],
+                        "affected_corridors": json.loads(r["affected_corridors_json"] or "[]"),
+                        "affected_stations": json.loads(r["affected_stations_json"] or "[]"),
+                        "suspended_stations": json.loads(r["suspended_stations_json"] or "[]"),
+                        "summary": r["summary"],
+                        "action_needed": r["action_needed"],
+                        "model_used": r["model_used"],
+                    }
+        return out
+
+    def save_advisory_interpretations(self, items: list[dict[str, Any]]) -> int:
+        """Upsert interpreted advisories into the content-hashed cache."""
+        if not items:
+            return 0
+        now_iso = now_toronto().isoformat()
+        rows = []
+        for it in items:
+            raw = str(it.get("raw_text") or "").strip()
+            if not raw:
+                continue
+            mhash = it.get("msg_hash") or hash_advisory_text(raw)
+            rows.append(
+                (
+                    mhash,
+                    raw,
+                    str(it.get("category") or "service_adjustment"),
+                    str(it.get("severity") or "info"),
+                    json.dumps(list(it.get("affected_corridors") or [])),
+                    json.dumps(list(it.get("affected_stations") or [])),
+                    json.dumps(list(it.get("suspended_stations") or [])),
+                    str(it.get("summary") or raw),
+                    str(it.get("action_needed") or ""),
+                    str(it.get("model_used") or "unknown"),
+                    now_iso,
+                    now_iso,
+                )
+            )
+        if not rows:
+            return 0
+        with self.connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO advisory_interpretations (
+                    msg_hash, raw_text, category, severity,
+                    affected_corridors_json, affected_stations_json, suspended_stations_json,
+                    summary, action_needed, model_used, created_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(msg_hash) DO UPDATE SET
+                    category = excluded.category,
+                    severity = excluded.severity,
+                    affected_corridors_json = excluded.affected_corridors_json,
+                    affected_stations_json = excluded.affected_stations_json,
+                    suspended_stations_json = excluded.suspended_stations_json,
+                    summary = excluded.summary,
+                    action_needed = excluded.action_needed,
+                    model_used = excluded.model_used,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                rows,
+            )
+            sdate = today_service_date()
+            for r in rows:
+                (
+                    mhash, raw, cat, sev, corrs_j, stats_j, susp_j,
+                    summ, act, model_u, created_at, last_seen_at
+                ) = r
+                conn.execute(
+                    """
+                    INSERT INTO advisory_history (
+                        service_date, msg_hash, raw_text, category, severity,
+                        affected_corridors_json, affected_stations_json, suspended_stations_json,
+                        summary, action_needed, model_used, first_seen_at, last_seen_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(service_date, msg_hash) DO UPDATE SET
+                        category = excluded.category,
+                        severity = excluded.severity,
+                        affected_corridors_json = excluded.affected_corridors_json,
+                        affected_stations_json = excluded.affected_stations_json,
+                        suspended_stations_json = excluded.suspended_stations_json,
+                        summary = excluded.summary,
+                        action_needed = excluded.action_needed,
+                        model_used = excluded.model_used,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (
+                        sdate, mhash, raw, cat, sev, corrs_j, stats_j, susp_j,
+                        summ, act, model_u, created_at, last_seen_at,
+                    ),
+                )
+        return len(rows)
+
+    def record_advisory_observations(
+        self,
+        observations: list[tuple[str, str]],
+        service_date: str | None = None,
+    ) -> None:
+        """Record (source, raw_text) observations in advisory_history & advisory_interpretations for audits."""
+        if not observations:
+            return
+        sdate = service_date or today_service_date()
+        now_iso = now_toronto().isoformat()
+        by_hash: dict[str, dict[str, Any]] = {}
+        for src, raw in observations:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            mhash = hash_advisory_text(text)
+            entry = by_hash.setdefault(mhash, {"raw_text": text, "sources": set()})
+            if src:
+                entry["sources"].add(src)
+        if not by_hash:
+            return
+
+        with self.connect() as conn:
+            hashes = list(by_hash.keys())
+            existing_ai: dict[str, sqlite3.Row] = {}
+            existing_hist: dict[str, sqlite3.Row] = {}
+            for i in range(0, len(hashes), 200):
+                chunk = hashes[i : i + 200]
+                ph = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT * FROM advisory_interpretations WHERE msg_hash IN ({ph})",
+                    tuple(chunk),
+                ).fetchall():
+                    existing_ai[r["msg_hash"]] = r
+                for r in conn.execute(
+                    f"SELECT msg_hash, sources_json, seen_count FROM advisory_history WHERE service_date = ? AND msg_hash IN ({ph})",
+                    (sdate, *chunk),
+                ).fetchall():
+                    existing_hist[r["msg_hash"]] = r
+
+            for mhash, info in by_hash.items():
+                ai_row = existing_ai.get(mhash)
+                hist_row = existing_hist.get(mhash)
+                src_set = set(info["sources"])
+                if ai_row:
+                    try:
+                        ai_sources = set(json.loads(ai_row["sources_json"] or "[]"))
+                    except Exception:
+                        ai_sources = set()
+                    merged_ai_src = json.dumps(sorted(ai_sources | src_set))
+                    conn.execute(
+                        """
+                        UPDATE advisory_interpretations
+                        SET sources_json = ?, seen_count = seen_count + 1, last_seen_at = ?
+                        WHERE msg_hash = ?
+                        """,
+                        (merged_ai_src, now_iso, mhash),
+                    )
+                    cat = ai_row["category"]
+                    sev = ai_row["severity"]
+                    corrs_j = ai_row["affected_corridors_json"]
+                    stats_j = ai_row["affected_stations_json"]
+                    susp_j = ai_row["suspended_stations_json"]
+                    summ = ai_row["summary"]
+                    act = ai_row["action_needed"]
+                    model_u = ai_row["model_used"]
+                else:
+                    cat = "service_adjustment"
+                    sev = "info"
+                    corrs_j = "[]"
+                    stats_j = "[]"
+                    susp_j = "[]"
+                    summ = info["raw_text"]
+                    act = ""
+                    model_u = "raw"
+
+                prev_hist_src: set[str] = set()
+                if hist_row:
+                    try:
+                        prev_hist_src = set(json.loads(hist_row["sources_json"] or "[]"))
+                    except Exception:
+                        prev_hist_src = set()
+                merged_hist_src = json.dumps(sorted(prev_hist_src | src_set))
+
+                conn.execute(
+                    """
+                    INSERT INTO advisory_history (
+                        service_date, msg_hash, raw_text, category, severity,
+                        affected_corridors_json, affected_stations_json, suspended_stations_json,
+                        summary, action_needed, model_used, sources_json, seen_count,
+                        first_seen_at, last_seen_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ON CONFLICT(service_date, msg_hash) DO UPDATE SET
+                        category = excluded.category,
+                        severity = excluded.severity,
+                        affected_corridors_json = excluded.affected_corridors_json,
+                        affected_stations_json = excluded.affected_stations_json,
+                        suspended_stations_json = excluded.suspended_stations_json,
+                        summary = excluded.summary,
+                        action_needed = excluded.action_needed,
+                        model_used = excluded.model_used,
+                        sources_json = excluded.sources_json,
+                        seen_count = advisory_history.seen_count + 1,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (
+                        sdate, mhash, info["raw_text"], cat, sev, corrs_j, stats_j, susp_j,
+                        summ, act, model_u, merged_hist_src, now_iso, now_iso,
+                    ),
+                )
+
+    def touch_advisory_interpretations(self, msg_hashes: list[str]) -> None:
+        """Refresh last_seen_at for active cached advisories during 5m message polls."""
+        hashes = list({h for h in msg_hashes if h})
+        if not hashes:
+            return
+        now_iso = now_toronto().isoformat()
+        with self.connect() as conn:
+            for i in range(0, len(hashes), 200):
+                chunk = hashes[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"UPDATE advisory_interpretations SET last_seen_at = ? WHERE msg_hash IN ({placeholders})",
+                    (now_iso, *chunk),
+                )
 
     # ---- Snapshots, Outcomes, Events ----
     def record_snapshot(self, snap: dict[str, Any]) -> tuple[str, int]:
@@ -1077,6 +2311,8 @@ class Database:
             # Prune expired sessions/link codes, old events, stale default guests, and orphan rows
             conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_iso,))
             conn.execute("DELETE FROM link_codes WHERE expires_at < ?", (now_iso,))
+            err_cutoff = (now - timedelta(days=14)).isoformat()
+            conn.execute("DELETE FROM client_errors WHERE created_at < ?", (err_cutoff,))
             events_pruned = int(
                 conn.execute("DELETE FROM events WHERE created_at < ?", (ev_cutoff,)).rowcount or 0
             )
@@ -1144,8 +2380,37 @@ class Database:
                 or 0
             )
 
+            station_cutoff_dt = now - timedelta(days=STATION_STALE_DAYS)
+            stale_stations = [
+                (r["corridor"], r["station_code"])
+                for r in conn.execute("SELECT corridor, station_code, last_seen_at FROM station_history").fetchall()
+                if (dt := _parse_iso_dt(r["last_seen_at"])) is None or dt < station_cutoff_dt
+            ]
+            stations_pruned = 0
+            if stale_stations:
+                conn.executemany(
+                    "DELETE FROM station_history WHERE corridor = ? AND station_code = ?",
+                    stale_stations,
+                )
+                stations_pruned = len(stale_stations)
+
+            adv_cutoff_dt = now - timedelta(days=ADVISORY_AI_RETENTION_DAYS)
+            adv_hist_cutoff = (now - timedelta(days=ADVISORY_AI_RETENTION_DAYS)).strftime("%Y-%m-%d")
+            stale_adv = [
+                (r["msg_hash"],)
+                for r in conn.execute("SELECT msg_hash, last_seen_at FROM advisory_interpretations").fetchall()
+                if (dt := _parse_iso_dt(r["last_seen_at"])) is None or dt < adv_cutoff_dt
+            ]
+            advisories_pruned = 0
+            if stale_adv:
+                conn.executemany("DELETE FROM advisory_interpretations WHERE msg_hash = ?", stale_adv)
+                advisories_pruned = len(stale_adv)
+            advisories_pruned += int(
+                conn.execute("DELETE FROM advisory_history WHERE service_date < ?", (adv_hist_cutoff,)).rowcount or 0
+            )
+
         merged_count = len(delete_ids)
-        total_cleaned = merged_count + pruned_old_count + events_pruned + users_pruned + orphans_cleaned
+        total_cleaned = merged_count + pruned_old_count + events_pruned + users_pruned + orphans_cleaned + stations_pruned + advisories_pruned
         maint_conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
         try:
             maint_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -1268,21 +2533,23 @@ class Database:
         trip_number: str,
         event_type: str,
         dedup_value: str | None = None,
+        notified_only: bool = True,
     ) -> bool:
+        notified_clause = "AND notified = 1" if notified_only else ""
         with self.connect() as conn:
             if user_id:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT payload_json FROM events
-                    WHERE user_id = ? AND service_date = ? AND trip_number = ? AND event_type = ? AND notified = 1
+                    WHERE user_id = ? AND service_date = ? AND trip_number = ? AND event_type = ? {notified_clause}
                     """,
                     (user_id, service_date, trip_number, event_type),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT payload_json FROM events
-                    WHERE user_id IS NULL AND service_date = ? AND trip_number = ? AND event_type = ? AND notified = 1
+                    WHERE user_id IS NULL AND service_date = ? AND trip_number = ? AND event_type = ? {notified_clause}
                     """,
                     (service_date, trip_number, event_type),
                 ).fetchall()
@@ -1300,6 +2567,27 @@ class Database:
                 except Exception:
                     pass
             return False
+
+    def has_severe_advisory_for_corridor(
+        self,
+        user_id: str,
+        service_date: str,
+        corridor: str,
+        notified_only: bool = True,
+    ) -> bool:
+        """Check whether a severe_advisory event has already been notified/logged for this line today."""
+        notified_clause = "AND notified = 1" if notified_only else ""
+        with self.connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT 1 FROM events
+                WHERE user_id = ? AND service_date = ? AND COALESCE(corridor, '') = ?
+                  AND event_type = 'severe_advisory' {notified_clause}
+                LIMIT 1
+                """,
+                (user_id, service_date, corridor or ""),
+            ).fetchone()
+            return row is not None
 
     def has_global_event(
         self,
@@ -1469,3 +2757,154 @@ class Database:
                 "users_count": conn.execute("SELECT COUNT(*) FROM users").fetchone()[0],
                 "db_size_kb": self.get_db_size_kb(),
             }
+
+    def list_user_profiles(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        query: str = "",
+    ) -> dict[str, Any]:
+        limit = max(1, min(int(limit or 50), 200))
+        offset = max(0, int(offset or 0))
+        q = (query or "").strip()
+        now_iso = now_toronto().isoformat()
+        with self.connect() as conn:
+            where = "WHERE u.id != '__global__'"
+            params: list[Any] = []
+            if q:
+                like = f"%{q}%"
+                where += (
+                    " AND (u.display_name LIKE ? OR u.id LIKE ?"
+                    " OR EXISTS (SELECT 1 FROM user_settings us WHERE us.user_id = u.id AND us.value_json LIKE ?))"
+                )
+                params.extend([like, like, like])
+
+            total = int(
+                conn.execute(f"SELECT COUNT(*) FROM users u {where}", params).fetchone()[0]
+            )
+            user_rows = conn.execute(
+                f"""
+                SELECT u.id, u.display_name, u.auth_provider, u.created_at, u.last_seen_at,
+                       u.first_ip, u.first_user_agent, u.first_client_info_json,
+                       u.last_ip, u.last_user_agent, u.last_client_info_json
+                FROM users u
+                {where}
+                ORDER BY u.last_seen_at DESC, u.created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+            if not user_rows:
+                return {"users": [], "total": total, "limit": limit, "offset": offset}
+
+            uids = [r["id"] for r in user_rows]
+            placeholders = ",".join("?" for _ in uids)
+
+            sess_rows_by_uid: dict[str, list[dict[str, Any]]] = {uid: [] for uid in uids}
+            for sr in conn.execute(
+                f"""
+                SELECT user_id, last_used_at, last_ip, user_agent, client_info_json
+                FROM sessions
+                WHERE user_id IN ({placeholders}) AND expires_at > ?
+                ORDER BY last_used_at DESC
+                """,
+                [*uids, now_iso],
+            ).fetchall():
+                cinfo: dict[str, Any] = {}
+                if sr["client_info_json"]:
+                    try:
+                        cinfo = json.loads(sr["client_info_json"])
+                    except Exception:
+                        cinfo = {}
+                sess_rows_by_uid[sr["user_id"]].append(
+                    {
+                        "last_used_at": sr["last_used_at"],
+                        "last_ip": sr["last_ip"],
+                        "user_agent": sr["user_agent"] or "",
+                        "client_info": cinfo,
+                    }
+                )
+            sess_map = {uid: len(rows) for uid, rows in sess_rows_by_uid.items()}
+            push_map = {
+                r["user_id"]: int(r["cnt"])
+                for r in conn.execute(
+                    f"SELECT user_id, COUNT(*) AS cnt FROM push_subscriptions WHERE user_id IN ({placeholders}) GROUP BY user_id",
+                    uids,
+                ).fetchall()
+            }
+            ev_map = {
+                r["user_id"]: (int(r["total_cnt"]), int(r["notified_cnt"] or 0))
+                for r in conn.execute(
+                    f"SELECT user_id, COUNT(*) AS total_cnt, SUM(CASE WHEN notified = 1 THEN 1 ELSE 0 END) AS notified_cnt FROM events WHERE user_id IN ({placeholders}) GROUP BY user_id",
+                    uids,
+                ).fetchall()
+            }
+            settings_by_uid: dict[str, list[Any]] = {uid: [] for uid in uids}
+            for sr in conn.execute(
+                f"SELECT user_id, key, value_json FROM user_settings WHERE user_id IN ({placeholders})",
+                uids,
+            ).fetchall():
+                settings_by_uid[sr["user_id"]].append(sr)
+
+            def _build_telemetry(ip: str | None, ua: str | None, cinfo_json: str | None, at: str | None) -> dict[str, Any] | None:
+                cinfo: dict[str, Any] | None = None
+                if cinfo_json:
+                    try:
+                        parsed = json.loads(cinfo_json)
+                        if isinstance(parsed, dict) and parsed:
+                            cinfo = parsed
+                    except Exception:
+                        cinfo = None
+                if not ip and not ua and not cinfo:
+                    return None
+                out: dict[str, Any] = {}
+                if at:
+                    out["at"] = at
+                if ip:
+                    out["ip"] = ip
+                if ua:
+                    out["user_agent"] = ua
+                if cinfo:
+                    out["client_info"] = cinfo
+                return out
+
+            profiles: list[dict[str, Any]] = []
+            for r in user_rows:
+                uid = r["id"]
+                merged = self._merge_user_settings_rows(settings_by_uid.get(uid, []))
+                ch = merged.get("channels") or {}
+                ev_total, ev_notified = ev_map.get(uid, (0, 0))
+                first_tel = _build_telemetry(
+                    r["first_ip"], r["first_user_agent"], r["first_client_info_json"], r["created_at"]
+                )
+                last_tel = _build_telemetry(
+                    r["last_ip"], r["last_user_agent"], r["last_client_info_json"], r["last_seen_at"]
+                )
+                profiles.append(
+                    {
+                        "id": uid,
+                        "display_name": r["display_name"] or "Commuter",
+                        "auth_provider": r["auth_provider"] or "anonymous",
+                        "created_at": r["created_at"],
+                        "last_seen_at": r["last_seen_at"],
+                        "session_count": sess_map.get(uid, 0),
+                        "first_telemetry": first_tel,
+                        "last_telemetry": last_tel,
+                        "push_subs_count": push_map.get(uid, 0),
+                        "events_count": ev_total,
+                        "notified_count": ev_notified,
+                        "route": merged.get("route") or {},
+                        "rules": merged.get("rules") or [],
+                        "channels": {
+                            "web_push_enabled": bool(ch.get("web_push_enabled")),
+                            "ntfy_enabled": bool(ch.get("ntfy_enabled")),
+                            "ntfy_topic": ch.get("ntfy_topic") or "",
+                            "webhook_enabled": bool(ch.get("webhook_enabled")),
+                            "has_webhook_url": bool(ch.get("webhook_url")),
+                        },
+                        "location_state": merged.get("location_state") or {},
+                    }
+                )
+
+            return {"users": profiles, "total": total, "limit": limit, "offset": offset}

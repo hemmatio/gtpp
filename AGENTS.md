@@ -19,7 +19,7 @@
 ## 2. Operations, Runtime & Cache-Busting Gotchas
 
 ### Server Daemon (`gotracker.sh` / `gotracker`)
-* Runs [`server.py`](server.py) on port **`29843`** inside detached `tmux` session **`gotracker-pp`** with an auto-restart loop logging to `server.log`.
+* Runs [`server.py`](server.py) on port **`29843`** as a detached `setsid` supervisor loop (reparented to PID 1, tracked via `.gotracker.pid`) with an auto-restart loop logging to `server.log`.
 * Commands: `./gotracker.sh {start|kill|restart|status|logs|open|cron}` (`./gotracker` is symlinked to `./gotracker.sh`).
 * Public HTTPS origin (reverse-proxied): `https://gtpp.omidhemmati.com/`.
 
@@ -31,7 +31,7 @@ Whenever modifying any file under `static/`:
 ### Live Database Safety (`data/gotracker.db`)
 * Never pollute the production SQLite file during smoke checks.
 * `session_middleware` in [`server.py`](server.py) mints new `users` rows on uncookied mutating requests and non-exempt `GET` routes.
-* **Safe uncookied read-only GET probes:** `/static/*`, `/sw.js`, `/manifest.json`, `/api/health`, `/`, `/api/catalog`, `/api/live`, `/api/events`, `/api/analytics`, `/api/analytics/export`, `/api/settings`, `/api/predict/platform`, `/api/push/vapid-public-key`, `/api/stream`, `/api/trip/*` (`_READ_ONLY_UNCOOKIED_PATHS`), plus `_BOT_UA_RE` user-agents (`curl/`, `python-requests`, bots) on `/api/me`.
+* **Safe uncookied read-only GET probes:** `/static/*`, `/sw.js`, `/manifest.json`, `/api/health`, `/`, `/api/me`, `/api/catalog`, `/api/live`, `/api/events`, `/api/analytics`, `/api/analytics/export`, `/api/settings`, `/api/predict/platform`, `/api/push/vapid-public-key`, `/api/stream`, `/api/trip/*` (`_READ_ONLY_UNCOOKIED_PATHS`); uncookied `POST /api/poll`, `/api/telemetry/client`, and `/api/telemetry/error` also do not mint `users` rows.
 * For isolated tests on real production data, use SQLite's read-only `.backup()` API into a `tempfile.TemporaryDirectory()` rather than touching `data/gotracker.db`.
 
 ---
@@ -47,6 +47,7 @@ Whenever modifying any file under `static/`:
 | [`db.py`](db.py) | `Database` repository (SQLite WAL + migrations, settings merge, auth/sessions/pairing, RLE snapshot deduplication, paginated scoped event queries, and `compact_snapshots()`). |
 | [`server.py`](server.py) | `aiohttp` routes, `request_timeout_middleware` (15s timeout, exempting SSE `/api/stream`), `session_middleware`, per-user live payload assembly, pairing/device revocation, webhooks, exports, and programmatic PNG icon generation (`ensure_icons()`). |
 | [`analytics.py`](analytics.py) | `compute_analytics()`, `collect_historical_platforms()`, `predict_platform()`, `find_nearest_union_trip()`, and `export_analytics_data()`. |
+| [`advisory_ai.py`](advisory_ai.py) | `AdvisoryInterpreter` 3-tier fallback router (`gemini-4-hydrogen` -> `gemini-3.5-flash-lite` -> `gemma-4-31b-it`), local safety boilerplate pre-filter, and `build_structured_advisories()`. |
 | [`webpush.py`](webpush.py) | Pure `cryptography` RFC 8291/8292 `aes128gcm` + VAPID JWT Web Push (`VapidManager`), `ntfy.sh`, and custom webhook dispatching (`dispatch_notification()`). |
 
 ### Frontend Modules (`static/`)
@@ -68,6 +69,9 @@ Whenever modifying any file under `static/`:
   * Users sync another browser / installed iOS PWA via short-lived 6-char codes (`link_codes`, `/api/session/link-code` + `/api/session/claim-link`).
   * `POST /api/session/remove-other-devices` deletes other `sessions` (`token_hash != caller`) and `push_subscriptions` (`endpoint != keep_endpoint`) **strictly scoped to `request["user_id"]`** (caller keeps active cookie + current browser push endpoint).
   * `POST /api/session/reset` revokes only the caller's current cookie and mints a fresh `users` row + session.
+* **Admin Gating & Telemetry:**
+  * Admin endpoints (`POST /api/system/compact`, `GET /api/admin/users`, `GET /api/admin/errors`, `POST /api/admin/errors/clear`) are gated server-side via `_is_admin_user()` (`_ADMIN_PROFILE_NAME` in [`server.py`](server.py)); only a boolean `is_admin` flag is exposed to the frontend.
+  * `sessions` tracks `last_ip` (from `X-Forwarded-For` / `X-Real-IP` / `request.remote`) and `client_info_json` (`POST /api/telemetry/client`), and `client_errors` logs browser JS errors (`POST /api/telemetry/error`, pruned after `14d` in `compact_snapshots()`).
 
 ### Background Poller & Upstream Deduplication ([`poller.py`](poller.py))
 * **Intervals:** `POLL_INTERVAL_ACTIVE = 20s` when any saved-route departure is within `-20m..+60m` or any rule/location trigger is eligible; `POLL_INTERVAL_IDLE = 45s` otherwise.
@@ -76,10 +80,12 @@ Whenever modifying any file under `static/`:
   1. Unique non-Union `(corridor, station)` pairs across active users (`signage_targets`, `union_targets`, `msg_targets`).
   2. Network-wide monitor (`__global__` feed): `DeparturesWithCoachCount/Union` + `Signage/Rail/{c}/UN` for all catalog corridors (`BR, GT, LE, LW, MI, RH, ST`) not already in `signage_targets`.
 * **Batch 2 (Selective Trip Detail):** Up to `6` imminent/recent saved-route trips (`-35m..+45m`) lacking a `trip_outcomes` row fetch `/Schedule/Today/Trip/{trip}` (cached `25s` in `_detail_cache`) for static `schTrack` and final `completeInfo` departure actuals.
-* **Alert Evaluation:** Inside `poll_once()`, skips passive stale guests lacking notification targets, custom settings, or recent browser activity; logs both `Sent` (`notified=1`) and `Logged` (`notified=0`, rule inactive/unmatched) events per user, deduplicated by `(service_date, trip_number, event_type, dedup_key)`. Dead `404`/`410` Web Push subscriptions auto-delete in [`webpush.py`](webpush.py).
+* **Alert Evaluation:** Inside `poll_once()`, skips passive stale guests lacking notification targets, custom settings, or recent browser activity; logs both `Sent` (`notified=1`) and `Logged` (`notified=0`, rule inactive/unmatched) events per user, deduplicated by `(service_date, trip_number, event_type, dedup_key)`. Also evaluates route-relevant `critical` advisories (`_evaluate_severe_advisory_alerts()`) at most once per `service_date` per `(user, msg_hash)` when `severe_advisory` is enabled and a rule/location trigger is active. Dead `404`/`410` Web Push subscriptions auto-delete in [`webpush.py`](webpush.py).
 
 ### Database Schema & Compaction ([`db.py`](db.py))
-* **Physical Legs (`live_departures`):** Keyed by `(service_date, trip_number, origin_code, dest_code)` and shared across all users; UI computes user-relative `"home_to_dest"` vs `"dest_to_home"` in `get_live_departures_for_route()`.
+* **Historical Stations (`station_history` + `app_meta`):** Keyed by `(corridor, station_code)` and updated on every `save_catalog()` (seeded on first boot from `catalog_cache`, `trip_snapshots`, `live_departures`, and a one-time `GO-GTFS.zip` import tracked by `app_meta.gtfs_seeded_at` inside `TrackerPoller.ensure_catalog()` so fresh deployments start with all 7 train corridors and stations with `gotracker.ca`-aligned names). `get_catalog()` and `ensure_catalog()` merge stations seen within `STATION_STALE_DAYS = 14` days back into `corridors[i].stops` and `stations`; stations unserviced for `>= 14` consecutive days are excluded and pruned during `compact_snapshots()`.
+* **AI Advisory Cache & Audit History (`advisory_interpretations` + `advisory_history` + `site_notices`):** Keyed by SHA-256 `msg_hash` of whitespace-normalized advisory text (`GEMINI_API_KEY` loaded from `.env` in [`config.py`](config.py)). Combines user-station `gotracker.ca` notices, active corridor-anchor notices (every `5m`), and `gotransit.com` public SSR `staticUpdates` (`site_notices`, refreshed every `6h`). Records daily observations (`advisory_history`, keyed by `(service_date, msg_hash)`) with `sources_json` and `seen_count` for manual category audits, pre-filters static safety disclaimers locally, batches unseen messages via [`advisory_ai.py`](advisory_ai.py), enriches `advisories_by_dir` with `is_relevant` / `suspended_stations` escalation in [`server.py`](server.py), and retains records for `365` days (`ADVISORY_AI_RETENTION_DAYS`).
+* **Physical Legs (`live_departures`), Daily GTFS Timetables (`rail_trip_stops`, `bus_trip_stops`), & Overrides (`superseded_rail_trips`):** `live_departures` is keyed by `(service_date, trip_number, origin_code, dest_code)` (`is_live=True`) and shared across all users; UI computes user-relative `"home_to_dest"` vs `"dest_to_home"` in `get_live_departures_for_route()`. `TrackerPoller.ensure_daily_schedules()` downloads `GO-GTFS.zip` on cold start / `service_date` rollover (`app_meta.rail_schedule_date` and `bus_schedule_date`) via `fetch_gtfs_daily_schedules()` + `save_daily_schedules()`, populating today's full rail (`route_type == "2"`) and bus (`route_type == "3"`) stop schedules so far-future trains render as `"Scheduled"` (`is_live=False`, dashed border/pill) until replaced by matching `live_departures` rows (deduplicated via exact `(trip_number, origin_code, dest_code)`, normalized `normalize_trip_number()` base digits for letter-suffixed overrides like `9017Q`, ±180s corridor override windows, and `superseded_rail_trips` for short-turned inbound signage trains missing `dest_code`); `/api/trip/{trip_number}` also falls back to `get_scheduled_rail_trip_detail()` if upstream detail is unavailable.
 * **RLE Snapshots (`trip_snapshots`):** Identical consecutive observations (`_snapshot_state_key()`, bucketing delay into ~30s intervals while splitting across `MINOR_DELAY_SEC = 180`) update `last_seen_at` and increment `sample_count` instead of inserting new rows. `compact_snapshots()` merges remaining consecutive RLE runs, prunes snapshots `>180d`, events `>90d`, expired `sessions`/`link_codes`, stale untouched guest users, and orphan rows (running `VACUUM` when `total_cleaned >= 50` or forced).
 * **Events Scopes & Pagination ([`db.py`](db.py), [`server.py`](server.py), [`static/app.js`](static/app.js)):**
   * `GET /api/events` supports `limit` (max 500; UI uses `EVENTS_PAGE_SIZE = 20`), `offset`, `type`, and `scope` (`"route"` or `"global"`), returning `{ scope, events, total, limit, offset, has_more }`.

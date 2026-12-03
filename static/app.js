@@ -11,6 +11,7 @@
     tripDetails: {},
     earlierOpenByDir: { home_to_dest: false, dest_to_home: false },
     lastBoardSig: null,
+    lastAdvSig: null,
     sse: null,
     sseConnected: false,
     fetchError: null,
@@ -244,6 +245,13 @@
     return `${Math.round(min / 60)}h ago`;
   }
 
+  function fmtDateShort(iso) {
+    if (!iso) return "--";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso).slice(0, 10);
+    return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  }
+
   function nowTorontoHHMM() {
     try {
       return new Intl.DateTimeFormat("en-CA", {
@@ -279,7 +287,7 @@
       }
       return `${absMin}m ago`;
     }
-    return fmtTime(fallbackIso);
+    return fallbackIso ? fmtTime(fallbackIso) : "";
   }
 
   function updateFreshnessUI() {
@@ -349,12 +357,14 @@
   }
 
   function isSafetyDisclaimer(msg) {
-    const low = String(msg || "").toLowerCase();
+    const text = String(msg || "").trim();
+    if (text.length > 180) return false;
+    const low = text.toLowerCase();
     return (
-      low.includes("yellow line") ||
-      low.includes("text help to") ||
-      low.includes("do not cross tracks") ||
-      low.includes("trains may move at any time")
+      low.startsWith("for your safety") ||
+      low.startsWith("if you ever feel unsafe") ||
+      (low.includes("yellow line") && !low.includes("construction") && !low.includes("platform ")) ||
+      low.includes("text help to 77777")
     );
   }
 
@@ -401,26 +411,146 @@
       armedBadge.innerHTML = `${svgIcon("bell-off", "sm")}<span>Outside schedule</span>`;
     }
 
+    const advStructured = (live.advisories_by_dir || {})[state.direction];
     const msgsByDir = live.station_messages_by_dir || {};
     const rawMsgs = msgsByDir[state.direction] ?? live.station_messages ?? [];
+    const advItems = Array.isArray(advStructured)
+      ? advStructured
+      : rawMsgs.map((m) => ({
+          raw_text: m,
+          summary: m,
+          category: isSafetyDisclaimer(m) ? "boilerplate" : "service_adjustment",
+          severity: isSafetyDisclaimer(m) ? "ignore" : "info",
+          action_needed: "",
+          is_relevant: !isSafetyDisclaimer(m),
+        }));
+
     const advBox = $("advisories-box");
-    if (rawMsgs.length > 0) {
-      const operational = rawMsgs.filter((m) => !isSafetyDisclaimer(m));
-      const safety = rawMsgs.filter((m) => isSafetyDisclaimer(m));
-      const sorted = [...operational, ...safety];
-      advBox.classList.remove("hidden");
-      if (operational.length > 0) {
-        $("advisories-summary").textContent =
-          safety.length > 0
-            ? `Service Advisories (${operational.length}) · ${safety.length} safety`
-            : `Service Advisories (${operational.length})`;
+    advBox.classList.remove("adv-critical", "adv-muted");
+    if (advItems.length > 0) {
+      const sevRank = { critical: 0, warning: 1, info: 2, ignore: 3 };
+      const catRank = {
+        service_suspension: 0,
+        bus_replacement: 1,
+        stop_relocation: 2,
+        accessibility: 3,
+        station_access: 4,
+        service_adjustment: 5,
+        unrelated_corridor: 6,
+        boilerplate: 7,
+      };
+      const catLabel = {
+        service_suspension: "Suspended",
+        bus_replacement: "Bus Detour",
+        stop_relocation: "Stop Moved",
+        accessibility: "Accessibility",
+        station_access: "Station Access",
+        service_adjustment: "Schedule",
+        unrelated_corridor: "Other Line",
+        boilerplate: "Safety",
+      };
+      const rankAdv = (a) => [
+        sevRank[a.severity] ?? 2,
+        a.station_impact === "suspended" ? 0 : 1,
+        (a.suspended_stations || []).length > 0 ? 0 : 1,
+        catRank[a.category] ?? 5,
+        a.station_match ? 0 : 1,
+      ];
+      const cmpAdv = (a, b) => {
+        const ra = rankAdv(a);
+        const rb = rankAdv(b);
+        for (let i = 0; i < ra.length; i++) {
+          if (ra[i] !== rb[i]) return ra[i] - rb[i];
+        }
+        return 0;
+      };
+      const relevant = advItems
+        .filter((a) => a.is_relevant && a.severity !== "ignore" && a.category !== "boilerplate")
+        .sort(cmpAdv);
+      const safety = advItems.filter((a) => a.severity === "ignore" || a.category === "boilerplate");
+      const sorted = [...relevant, ...safety];
+
+      if (sorted.length > 0) {
+        advBox.classList.remove("hidden");
+        const hasCritical = relevant.some((a) => a.severity === "critical");
+        if (hasCritical) {
+          advBox.classList.add("adv-critical");
+        } else if (relevant.length === 0) {
+          advBox.classList.add("adv-muted");
+        }
+
+        const top = relevant[0];
+        let summaryHeader = "";
+        if (top && (top.severity === "critical" || top.severity === "warning") && top.summary) {
+          const extra = sorted.length - 1;
+          summaryHeader = extra > 0 ? `${top.summary} (+${extra} more)` : top.summary;
+        } else if (relevant.length > 0) {
+          summaryHeader = safety.length > 0
+            ? `Service Advisories (${relevant.length}) · ${safety.length} safety`
+            : `Service Advisories (${relevant.length})`;
+        } else {
+          summaryHeader = `Station Safety Notices (${safety.length})`;
+        }
+        $("advisories-summary").textContent = summaryHeader;
+
+        const advSig = JSON.stringify({
+          dir: state.direction,
+          items: sorted.map((a) => [a.msg_hash, a.category, a.severity, a.summary, a.action_needed]),
+        });
+        if (advSig !== state.lastAdvSig) {
+          state.lastAdvSig = advSig;
+          $("advisories-list").innerHTML = sorted
+            .map((a) => {
+              const isSafety = a.severity === "ignore" || a.category === "boilerplate";
+              const lbl = isSafety ? "Safety" : catLabel[a.category] || "Notice";
+              const tagCls = isSafety
+                ? "muted"
+                : a.severity === "critical"
+                  ? "danger"
+                  : a.severity === "warning"
+                    ? "warn"
+                    : "info";
+              const actionHtml = !isSafety && a.action_needed
+                ? `<span class="pill muted">${escapeHtml(a.action_needed)}</span>`
+                : "";
+              const summaryTxt = (a.summary || a.raw_text || "").trim();
+              const rawClean = (a.raw_text || "")
+                .replace(/\s*(?:See|Learn more at|Check schedules at)\s+gotransit\.com\.?/gi, "")
+                .trim();
+              const hasExtraDetail =
+                !isSafety &&
+                rawClean.length > summaryTxt.length + 90 &&
+                rawClean.toLowerCase() !== summaryTxt.toLowerCase();
+              const showRaw = hasExtraDetail
+                ? `
+                  <details class="adv-raw-details">
+                    <summary class="adv-raw-toggle">
+                      <span>Full details</span>
+                      ${svgIcon("chevron-down", "sm adv-chevron")}
+                    </summary>
+                    <div class="adv-raw">${escapeHtml(a.raw_text)}</div>
+                  </details>
+                `
+                : "";
+              return `
+                <li class="${isSafety ? "adv-safety" : ""}">
+                  <div class="adv-row-head">
+                    <span class="pill ${tagCls}">${escapeHtml(lbl)}</span>
+                    ${actionHtml}
+                  </div>
+                  <div class="adv-summary">${escapeHtml(summaryTxt)}</div>
+                  ${showRaw}
+                </li>
+              `;
+            })
+            .join("");
+        }
       } else {
-        $("advisories-summary").textContent = `Station Safety Notices (${safety.length})`;
+        state.lastAdvSig = null;
+        advBox.classList.add("hidden");
       }
-      $("advisories-list").innerHTML = sorted
-        .map((m) => `<li class="${isSafetyDisclaimer(m) ? "adv-safety" : ""}">${escapeHtml(m)}</li>`)
-        .join("");
     } else {
+      state.lastAdvSig = null;
       advBox.classList.add("hidden");
     }
 
@@ -443,12 +573,18 @@
       const isDelayed = delayMin >= 3;
       const isProceed = (d.info_status || "").toLowerCase().includes("proceed");
       const isUnionOrigin = d.origin_code === "UN";
+      const isBus = d.mode === "bus";
+      const isScheduledOnly = d.is_live === false;
+      const hasRelCountdown = minsUntil <= 180;
 
-      const countdownTxt = formatCountdown(minsUntil, d.predicted_time || d.scheduled_time);
+      const countdownTxt = formatCountdown(minsUntil);
+      const heroCountdownTxt = formatCountdown(minsUntil, d.predicted_time || d.scheduled_time);
 
       let platHtml = `<div class="plat-badge">Plat —</div>`;
       const pred = d.predicted_platform;
-      if (d.platform && d.platform !== "-") {
+      if (isBus) {
+        platHtml = `<div class="plat-badge hint">${escapeHtml(d.platform || "Bus")}</div>`;
+      } else if (d.platform && d.platform !== "-") {
         if (isProceed) {
           platHtml = `<div class="plat-badge assigned proceed">Plat ${escapeHtml(d.platform)}</div>`;
         } else if (isUnionOrigin) {
@@ -466,18 +602,24 @@
         platHtml = `<div class="plat-badge hint">Sched ${escapeHtml(d.sch_track)}</div>`;
       }
 
-      let statusPill = `<span class="pill">On Time</span>`;
+      let statusPill = isScheduledOnly
+        ? `<span class="pill muted sched">Scheduled</span>`
+        : `<span class="pill">On Time</span>`;
       if (d.is_cancelled) {
         statusPill = `<span class="pill danger">Cancelled</span>`;
       } else if (isDelayed) {
-        statusPill = `<span class="pill warn">+${delayMin}m Late</span>`;
+        statusPill = `<span class="pill warn">${delayMin}m Late</span>`;
+      } else if (delayMin <= -3) {
+        statusPill = `<span class="pill info">${Math.abs(delayMin)}m Early</span>`;
       } else if (isProceed) {
         statusPill = `<span class="pill">Boarding</span>`;
       }
 
       const isShort =
         d.coach_count != null && d.scheduled_coach_count && d.coach_count < d.scheduled_coach_count;
-      const metaBits = [`Train #${escapeHtml(d.trip_number)}`];
+      const metaBits = isBus
+        ? [`Bus ${escapeHtml(d.bus_route || "")} #${escapeHtml(d.trip_number)}`.trim()]
+        : [`Train #${escapeHtml(d.trip_number)}`];
       if (d.coach_count != null && !isShort) {
         metaBits.push(`${d.coach_count} cars`);
       }
@@ -500,8 +642,11 @@
         predMs,
         isPast,
         isDelayed,
+        isScheduledOnly,
+        hasRelCountdown,
         isExpanded,
         countdownTxt,
+        heroCountdownTxt,
         platHtml,
         statusPill,
         metaText,
@@ -523,7 +668,10 @@
       err: state.expandedTrip ? state.tripDetails[state.expandedTrip]?.error || null : null,
       items: enriched.map((item) => ({
         t: item.d.trip_number,
+        m: item.d.mode || "rail",
+        lv: item.d.is_live !== false,
         p: item.isPast,
+        hr: item.hasRelCountdown,
         pl: item.d.platform,
         pr: item.d.predicted_platform?.platform || null,
         prc: item.d.predicted_platform?.confidence_pct || null,
@@ -547,14 +695,19 @@
     if (upcoming.length > 0) {
       const hero = upcoming[0];
       const restUpcoming = upcoming.slice(1);
+      const heroSubTimes = hero.hasRelCountdown
+        ? `<span class="hero-time ${hero.isDelayed ? "struck" : ""}">${fmtTime(hero.d.scheduled_time)}</span>${hero.isDelayed ? `<span class="hero-pred">${fmtTime(hero.d.predicted_time)}</span>` : ""}`
+        : hero.isDelayed
+          ? `<span class="hero-time struck">${fmtTime(hero.d.scheduled_time)}</span>`
+          : "";
 
       html += `
-        <div class="hero-dep ${hero.isExpanded ? "expanded" : ""}" data-trip="${escapeHtml(hero.d.trip_number)}">
+        <div class="hero-dep ${hero.isScheduledOnly ? "scheduled-only" : ""} ${hero.isExpanded ? "expanded" : ""}" data-trip="${escapeHtml(hero.d.trip_number)}">
           <button type="button" class="dep-trigger" aria-expanded="${hero.isExpanded ? "true" : "false"}">
             <div class="hero-top">
               <div>
                 <div class="hero-kicker">Next departure</div>
-                <div class="hero-countdown" data-target-ms="${hero.predMs}">${hero.countdownTxt}</div>
+                <div class="hero-countdown" data-target-ms="${hero.predMs}" data-rel="${hero.hasRelCountdown ? "1" : "0"}">${hero.heroCountdownTxt}</div>
               </div>
               <div class="dep-right">
                 ${hero.platHtml}
@@ -562,8 +715,7 @@
               </div>
             </div>
             <div class="hero-sub">
-              <span class="hero-time ${hero.isDelayed ? "struck" : ""}">${fmtTime(hero.d.scheduled_time)}</span>
-              ${hero.isDelayed ? `<span class="hero-pred">${fmtTime(hero.d.predicted_time)}</span>` : ""}
+              ${heroSubTimes}
               ${hero.statusPill}
               ${hero.shortBadge}
               ${hero.metaText}
@@ -621,8 +773,8 @@
   function renderDepRows(items) {
     return items
       .map(
-        ({ d, predMs, isPast, isDelayed, isExpanded, countdownTxt, platHtml, statusPill, metaText, shortBadge, alertIcon, detailHtml }) => `
-          <div class="dep-row ${isPast ? "past" : ""} ${isExpanded ? "expanded" : ""}" data-trip="${escapeHtml(d.trip_number)}">
+        ({ d, predMs, isPast, isDelayed, isScheduledOnly, isExpanded, countdownTxt, platHtml, statusPill, metaText, shortBadge, alertIcon, detailHtml }) => `
+          <div class="dep-row ${isPast ? "past" : ""} ${isScheduledOnly ? "scheduled-only" : ""} ${isExpanded ? "expanded" : ""}" data-trip="${escapeHtml(d.trip_number)}">
             <button type="button" class="dep-trigger" aria-expanded="${isExpanded ? "true" : "false"}">
               <div class="dep-main">
                 <div class="dep-times">
@@ -662,7 +814,14 @@
       if (wasPast !== (minsUntil < -3)) {
         bucketChanged = true;
       }
-      el.textContent = formatCountdown(minsUntil, new Date(targetMs).toISOString());
+      if (el.classList.contains("hero-countdown")) {
+        if ((el.dataset.rel === "1") !== (minsUntil <= 180)) {
+          bucketChanged = true;
+        }
+        el.textContent = formatCountdown(minsUntil, new Date(targetMs).toISOString());
+      } else {
+        el.textContent = formatCountdown(minsUntil);
+      }
     });
     if (bucketChanged) {
       renderBoard();
@@ -697,6 +856,18 @@
   }
 
   function renderTripDetail(dep) {
+    if (dep.mode === "bus") {
+      const arrTxt = dep.arrival_time ? ` &middot; Arrives ${fmtTime(dep.arrival_time)}` : "";
+      const hsTxt = dep.headsign
+        ? `${escapeHtml(dep.headsign)}${arrTxt}`
+        : `Bus Route ${escapeHtml(dep.bus_route || "")}${arrTxt}`;
+      return `
+        <div class="dep-detail">
+          <div class="pill muted mb-8"><span>Scheduled GO Bus &middot; ${hsTxt}</span></div>
+          <span class="hint mb-0">Live bus bay &amp; delay tracking requires Open Data API integration.</span>
+        </div>
+      `;
+    }
     const tripNum = dep.trip_number;
     const det = state.tripDetails[tripNum];
     const pred = dep.predicted_platform;
@@ -704,6 +875,10 @@
     const predLine =
       pred && pred.platform
         ? `<div class="pill info mb-8"><span>Estimated Track ${escapeHtml(pred.platform)} (${pred.confidence_pct}%)${predBasis ? ` &middot; ${escapeHtml(predBasis)}` : ""}</span></div>`
+        : "";
+    const schedNote =
+      dep.is_live === false
+        ? `<div class="hint mb-8">Scheduled timetable only &mdash; live tracking and coach counts appear closer to departure.</div>`
         : "";
 
     if (!det) {
@@ -721,13 +896,14 @@
       return `
         <div class="dep-detail" aria-busy="true">
           ${predLine}
+          ${schedNote}
           <div class="hint mb-8"><span class="skel" style="width:142px">&nbsp;</span></div>
           ${stopSkels}
         </div>
       `;
     }
     if (det.error) {
-      return `<div class="dep-detail">${predLine}<span class="hint mb-0">Timeline unavailable: ${escapeHtml(det.error)}</span></div>`;
+      return `<div class="dep-detail">${predLine}${schedNote}<span class="hint mb-0">Timeline unavailable: ${escapeHtml(det.error)}</span></div>`;
     }
     const rows = (det.stops || [])
       .map((s) => {
@@ -736,7 +912,7 @@
         const track = (ci && ci.actTrack) || s.schTrack || "—";
         const delayS = ci && ci.delaySecond ? Math.round(ci.delaySecond / 60) : 0;
         const timeTxt = act
-          ? `${s.schArrival} &rarr; <b>${act}</b>${delayS >= 3 ? ` (+${delayS}m)` : ""}`
+          ? `${s.schArrival} &rarr; <b>${act}</b>${delayS >= 3 ? ` (${delayS}m late)` : delayS <= -3 ? ` (${Math.abs(delayS)}m early)` : ""}`
           : s.schArrival || s.schDeparture || "--:--";
         return `
           <div class="stop-row ${s.isStopping ? "" : "not-stopping"}">
@@ -751,6 +927,7 @@
     return `
       <div class="dep-detail">
         ${predLine}
+        ${schedNote}
         <div class="hint mb-8">${escapeHtml(headerMeta.join(" · "))}</div>
         ${rows}
       </div>
@@ -765,6 +942,10 @@
     }
     state.expandedTrip = tripNum;
     renderBoard();
+    const isBus = (state.live?.departures || []).some(
+      (d) => String(d.trip_number) === String(tripNum) && d.mode === "bus"
+    );
+    if (isBus) return;
     try {
       const det = await api(`/api/trip/${encodeURIComponent(tripNum)}`);
       state.tripDetails[tripNum] = det;
@@ -778,37 +959,72 @@
     if (!state.catalog || !state.settings) return;
     const corridors = state.catalog.corridors || [];
     const route = state.settings.route || {};
+    const homeCorrSel = $("sel-home-corr");
+    const homeStatSel = $("sel-home-stat");
+    const destCorrSel = $("sel-dest-corr");
+    const destStatSel = $("sel-dest-stat");
+    const diffChk = $("chk-diff-dest-corr");
+    const destCorrField = $("field-dest-corr");
 
-    function fillPair(corrSelId, statSelId, selectedCorr, selectedStat) {
-      const corrSel = $(corrSelId);
-      const statSel = $(statSelId);
-      corrSel.innerHTML = corridors
-        .map((c) => `<option value="${c.code}">${escapeHtml(c.name)} (${c.code})</option>`)
-        .join("");
-      corrSel.value = selectedCorr;
+    const corrOpts = corridors
+      .map((c) => `<option value="${c.code}">${escapeHtml(c.name)} (${c.code})</option>`)
+      .join("");
+    homeCorrSel.innerHTML = corrOpts;
+    destCorrSel.innerHTML = corrOpts;
 
-      function updateStations(pickCode) {
-        const prevCode = statSel.value;
-        const c = corridors.find((x) => x.code === corrSel.value) || corridors[0];
-        const stops = c ? c.stops : [];
-        statSel.innerHTML = stops
-          .map((s) => `<option value="${s.code}">${escapeHtml(s.name)} (${s.code})</option>`)
-          .join("");
-        if (pickCode && stops.some((s) => s.code === pickCode)) {
-          statSel.value = pickCode;
-        } else if (prevCode && stops.some((s) => s.code === prevCode)) {
-          statSel.value = prevCode;
-        } else if (statSelId === "sel-dest-stat" && stops.some((s) => s.code === "UN")) {
-          statSel.value = "UN";
-        }
-      }
-
-      updateStations(selectedStat);
-      corrSel.onchange = () => updateStations(null);
+    const isCrossLine =
+      Boolean(route.home_corridor && route.dest_corridor && route.home_corridor !== route.dest_corridor);
+    homeCorrSel.value = route.home_corridor || (corridors[0] && corridors[0].code) || "";
+    destCorrSel.value = isCrossLine ? route.dest_corridor : homeCorrSel.value;
+    if (diffChk && destCorrField) {
+      diffChk.checked = isCrossLine;
+      destCorrField.classList.toggle("hidden", !isCrossLine);
     }
 
-    fillPair("sel-home-corr", "sel-home-stat", route.home_corridor, route.home_station);
-    fillPair("sel-dest-corr", "sel-dest-stat", route.dest_corridor, route.dest_station);
+    function updateStations(corrCode, statSel, pickCode, preferUnion) {
+      const prevCode = statSel.value;
+      const c = corridors.find((x) => x.code === corrCode) || corridors[0];
+      const stops = c ? c.stops : [];
+      statSel.innerHTML = stops
+        .map((s) => `<option value="${s.code}">${escapeHtml(s.name)} (${s.code})</option>`)
+        .join("");
+      if (pickCode && stops.some((s) => s.code === pickCode)) {
+        statSel.value = pickCode;
+      } else if (prevCode && stops.some((s) => s.code === prevCode)) {
+        statSel.value = prevCode;
+      } else if (preferUnion && stops.some((s) => s.code === "UN")) {
+        statSel.value = "UN";
+      }
+    }
+
+    updateStations(homeCorrSel.value, homeStatSel, route.home_station, false);
+    updateStations(
+      diffChk && diffChk.checked ? destCorrSel.value : homeCorrSel.value,
+      destStatSel,
+      route.dest_station,
+      true
+    );
+
+    homeCorrSel.onchange = () => {
+      updateStations(homeCorrSel.value, homeStatSel, null, false);
+      if (!diffChk || !diffChk.checked) {
+        destCorrSel.value = homeCorrSel.value;
+        updateStations(homeCorrSel.value, destStatSel, null, true);
+      }
+    };
+    destCorrSel.onchange = () => {
+      updateStations(destCorrSel.value, destStatSel, null, true);
+    };
+    if (diffChk && destCorrField) {
+      diffChk.onchange = () => {
+        const enabled = diffChk.checked;
+        destCorrField.classList.toggle("hidden", !enabled);
+        if (!enabled) {
+          destCorrSel.value = homeCorrSel.value;
+          updateStations(homeCorrSel.value, destStatSel, null, true);
+        }
+      };
+    }
   }
 
   function routeStationName(code) {
@@ -828,6 +1044,12 @@
     sel.options[2].textContent = "Both Directions";
   }
 
+  function normalizeTimeInput(val, fallback) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(val || "").trim());
+    if (!m) return fallback;
+    return m[1].padStart(2, "0") + ":" + m[2];
+  }
+
   function openRuleForm(rule = null) {
     updateRuleDirectionLabels();
     const form = $("rule-form");
@@ -837,8 +1059,8 @@
       $("rule-edit-id").value = rule.id;
       $("rule-name").value = rule.name || "";
       $("rule-dir").value = rule.direction || "home_to_dest";
-      $("rule-start").value = rule.start || "06:30";
-      $("rule-end").value = rule.end || "09:30";
+      $("rule-start").value = normalizeTimeInput(rule.start, "06:30");
+      $("rule-end").value = normalizeTimeInput(rule.end, "09:30");
       const activeSet = new Set(rule.days || [0, 1, 2, 3, 4]);
       $("rule-days-picker").querySelectorAll(".day-btn").forEach((b) => {
         const on = activeSet.has(Number(b.dataset.day));
@@ -923,6 +1145,7 @@
     $("pref-proceed").checked = !!p.boarding_proceed;
     $("pref-cancelled").checked = !!p.cancelled;
     $("pref-short").checked = !!p.short_train;
+    $("pref-severe-adv").checked = p.severe_advisory !== false;
     $("pref-delay-min").value = p.delay_threshold_min ?? 3;
     $("pref-delay-step").value = p.delay_change_step_min ?? 3;
     $("pref-lead-min").value = p.lead_window_min ?? 90;
@@ -1485,6 +1708,228 @@
     return Promise.all([loadAnalytics(), loadEvents()]);
   }
 
+  function syncAdminUI(isAdmin) {
+    const adminCard = $("admin-panel-card");
+    if (adminCard) adminCard.classList.toggle("hidden", !isAdmin);
+    if (!isAdmin) {
+      if (adminCard) adminCard.open = false;
+      const box = $("compact-result");
+      if (box) box.classList.add("hidden");
+      const list = $("admin-users-list");
+      if (list) list.innerHTML = "";
+      const errList = $("admin-errors-list");
+      if (errList) errList.innerHTML = "";
+      state.adminUsersLoaded = false;
+    }
+  }
+
+  function collectClientTelemetry() {
+    const standalone =
+      window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+    return {
+      standalone,
+      notif_permission: "Notification" in window ? Notification.permission : "unsupported",
+      sw_supported: "serviceWorker" in navigator,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+      platform: navigator.platform || "",
+    };
+  }
+
+  let clientTelemetrySent = false;
+  function sendClientTelemetry(force = false) {
+    if (clientTelemetrySent && !force) return;
+    if (!state.me?.user?.id || state.me.user.id === "guest") return;
+    clientTelemetrySent = true;
+    fetch("/api/telemetry/client", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectClientTelemetry()),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  let clientErrorReports = 0;
+  function reportClientError(kind, message, source = "", stack = "") {
+    if (clientErrorReports >= 5 || !message) return;
+    clientErrorReports += 1;
+    fetch("/api/telemetry/error", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind,
+        message: String(message).slice(0, 500),
+        source: String(source || "").slice(0, 240),
+        stack: String(stack || "").slice(0, 2000),
+      }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  window.addEventListener("error", (ev) => {
+    reportClientError(
+      "error",
+      ev.message || "Script error",
+      ev.filename ? `${ev.filename}:${ev.lineno || 0}` : "",
+      ev.error?.stack || ""
+    );
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev.reason;
+    reportClientError(
+      "unhandledrejection",
+      reason?.message || String(reason || "Unhandled rejection"),
+      "",
+      reason?.stack || ""
+    );
+  });
+
+  let adminUsersOffset = 0;
+  const ADMIN_USERS_LIMIT = 30;
+
+  async function loadAdminUsers(resetOffset = false) {
+    if (!state.me?.user?.is_admin) return;
+    if (resetOffset) adminUsersOffset = 0;
+    const listEl = $("admin-users-list");
+    const countEl = $("admin-users-count");
+    const pagerEl = $("admin-users-pager");
+    if (!listEl) return;
+    const q = ($("admin-users-search")?.value || "").trim();
+    listEl.innerHTML = `<div class="hint mb-0">Loading profiles...</div>`;
+    try {
+      const params = new URLSearchParams({
+        limit: String(ADMIN_USERS_LIMIT),
+        offset: String(adminUsersOffset),
+      });
+      if (q) params.set("q", q);
+      const res = await api(`/api/admin/users?${params.toString()}`);
+      state.adminUsersLoaded = true;
+      const users = res.users || [];
+      const total = res.total || 0;
+      if (countEl) countEl.textContent = String(total);
+      if (!users.length) {
+        listEl.innerHTML = `<div class="hint mb-0">No matching user profiles found.</div>`;
+        pagerEl?.classList.add("hidden");
+        return;
+      }
+      const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+      listEl.innerHTML = users
+        .map((u) => {
+          const r = u.route || {};
+          const routeLabel =
+            r.home_station && r.dest_station
+              ? `${escapeHtml(r.home_corridor || "")} ${escapeHtml(r.home_station)} &rarr; ${escapeHtml(r.dest_corridor || r.home_corridor || "")} ${escapeHtml(r.dest_station)}`
+              : "Default route";
+          const rules = u.rules || [];
+          const enabledRules = rules.filter((x) => x.enabled).length;
+          const ch = u.channels || {};
+          const chTags = [];
+          if (ch.web_push_enabled) chTags.push(`Push (${u.push_subs_count || 0})`);
+          if (ch.ntfy_enabled) chTags.push(`ntfy${ch.ntfy_topic ? ":" + escapeHtml(ch.ntfy_topic) : ""}`);
+          if (ch.webhook_enabled && ch.has_webhook_url) chTags.push("Webhook");
+          const rulesHtml = rules.length
+            ? rules
+                .map((rl) => {
+                  const days = (rl.days || []).map((d) => dayNames[d] || d).join(",");
+                  return `<div>${rl.enabled ? "&#10003;" : "&#9675;"} <b>${escapeHtml(rl.name || "Rule")}</b> &middot; ${escapeHtml(rl.direction || "")} &middot; ${escapeHtml(rl.start || "")}-${escapeHtml(rl.end || "")} (${escapeHtml(days)})</div>`;
+                })
+                .join("")
+            : `<div>No custom rules</div>`;
+          const fmtTelLine = (label, t) => {
+            if (!t) return "";
+            const parts = [];
+            if (t.ip) parts.push(`IP <code>${escapeHtml(t.ip)}</code>`);
+            const ci = t.client_info || {};
+            if (ci.standalone === true) parts.push("PWA");
+            else if (ci.standalone === false) parts.push("Browser");
+            if (ci.notif_permission) parts.push(`Push:${escapeHtml(ci.notif_permission)}`);
+            if (ci.viewport) parts.push(escapeHtml(ci.viewport));
+            if (ci.tz) parts.push(escapeHtml(ci.tz));
+            if (ci.platform) parts.push(escapeHtml(ci.platform));
+            if (t.user_agent) parts.push(`<span style="opacity:0.8">${escapeHtml(t.user_agent)}</span>`);
+            if (!parts.length) return "";
+            return `<div class="admin-user-meta" style="margin-top:4px;"><span><b>${escapeHtml(label)}:</b> ${parts.join(" &middot; ")}</span></div>`;
+          };
+          const firstTelHtml = fmtTelLine("First Saved", u.first_telemetry);
+          const lastTelHtml = fmtTelLine("Latest Session", u.last_telemetry);
+          return `
+            <div class="admin-user-item">
+              <div class="admin-user-head">
+                <div>
+                  <span class="admin-user-name">${escapeHtml(u.display_name || "Commuter")}</span>
+                  <span class="admin-user-id">${escapeHtml(u.id)}</span>
+                </div>
+                <span class="pill muted">${routeLabel}</span>
+              </div>
+              <div class="admin-user-meta">
+                <span>Seen ${u.last_seen_at ? fmtRelative(u.last_seen_at) : "never"}</span>
+                <span>Sessions: <b>${u.session_count ?? 0}</b></span>
+                <span>Rules: <b>${enabledRules}/${rules.length}</b></span>
+                <span>Alerts: <b>${u.notified_count ?? 0}/${u.events_count ?? 0}</b></span>
+                <span>Channels: <b>${chTags.length ? chTags.join(", ") : "none"}</b></span>
+              </div>
+              ${firstTelHtml}
+              ${lastTelHtml}
+              <details class="admin-user-details">
+                <summary>Rules (Created ${u.created_at ? fmtDateShort(u.created_at) : "--"})</summary>
+                ${rulesHtml}
+              </details>
+            </div>
+          `;
+        })
+        .join("");
+      if (pagerEl) {
+        const showPager = total > ADMIN_USERS_LIMIT;
+        pagerEl.classList.toggle("hidden", !showPager);
+        if (showPager) {
+          const page = Math.floor(adminUsersOffset / ADMIN_USERS_LIMIT) + 1;
+          const totalPages = Math.max(1, Math.ceil(total / ADMIN_USERS_LIMIT));
+          $("admin-users-page-info").textContent = `Page ${page} of ${totalPages}`;
+          $("btn-admin-users-prev").disabled = adminUsersOffset <= 0;
+          $("btn-admin-users-next").disabled = adminUsersOffset + ADMIN_USERS_LIMIT >= total;
+        }
+      }
+    } catch (err) {
+      listEl.innerHTML = `<div class="hint mb-0">Failed to load profiles: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function loadAdminErrors() {
+    if (!state.me?.user?.is_admin) return;
+    const listEl = $("admin-errors-list");
+    const countEl = $("admin-errors-count");
+    if (!listEl) return;
+    listEl.innerHTML = `<div class="hint mb-0">Loading errors...</div>`;
+    try {
+      const res = await api("/api/admin/errors?limit=50");
+      const errs = res.errors || [];
+      if (countEl) countEl.textContent = String(errs.length);
+      if (!errs.length) {
+        listEl.innerHTML = `<div class="hint mb-0">No client errors recorded.</div>`;
+        return;
+      }
+      listEl.innerHTML = errs
+        .map(
+          (e) => `
+          <div class="admin-user-item">
+            <div class="admin-user-head">
+              <div>
+                <span class="admin-user-name">${escapeHtml(e.kind || "error")}</span>
+                <span class="admin-user-id">${escapeHtml(e.display_name || e.user_id || "guest")} · ${escapeHtml(e.ip || "--")}</span>
+              </div>
+              <span class="pill muted">${e.created_at ? fmtRelative(e.created_at) : "--"}</span>
+            </div>
+            <div class="admin-user-meta"><span>${escapeHtml(e.message || "")}</span></div>
+            ${e.source || e.stack ? `<details class="admin-user-details"><summary>Trace</summary>${e.source ? `<div><code>${escapeHtml(e.source)}</code></div>` : ""}${e.stack ? `<pre style="white-space:pre-wrap;margin:4px 0 0;font-size:11px;">${escapeHtml(e.stack)}</pre>` : ""}</details>` : ""}
+          </div>
+        `
+        )
+        .join("");
+    } catch (err) {
+      listEl.innerHTML = `<div class="hint mb-0">Failed to load errors: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
   async function loadSystemTab() {
     const setupUrlEl = $("pwa-setup-url");
     if (setupUrlEl) setupUrlEl.textContent = window.location.origin;
@@ -1493,6 +1938,11 @@
       const [h, me] = await Promise.all([api("/api/health"), api("/api/me")]);
       state.me = me;
       const u = me.user || {};
+      syncAdminUI(Boolean(u.is_admin));
+      if (u.is_admin && !state.adminUsersLoaded) {
+        loadAdminUsers(true);
+        loadAdminErrors();
+      }
       $("profile-name-input").value = u.display_name || "Commuter";
       $("profile-stats").removeAttribute("aria-busy");
       $("profile-stats").innerHTML = `
@@ -1510,8 +1960,9 @@
         <div class="stat-row"><span>Live Departures Cached</span><b>${h.trips_live}</b></div>
         <div class="stat-row"><span>Snapshots Stored</span><b>${h.snapshots_count} (${obs} polls, ${savedPct}% saved)</b></div>
         <div class="stat-row"><span>Outcomes Stored</span><b>${h.outcomes_count}</b></div>
-        <div class="stat-row"><span>Database Size</span><b>${h.db_size_kb != null ? h.db_size_kb + " KB" : "--"}</b></div>
       `;
+      const adminDbSizeEl = $("admin-db-size");
+      if (adminDbSizeEl) adminDbSizeEl.textContent = h.db_size_kb != null ? h.db_size_kb + " KB" : "--";
 
       const standalone =
         window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
@@ -1905,6 +2356,35 @@
     $("btn-conn-retry").addEventListener("click", doPoll);
     $("btn-force-reload")?.addEventListener("click", forceReloadApp);
 
+    $("btn-admin-load-users")?.addEventListener("click", () => loadAdminUsers(false));
+    $("btn-admin-load-errors")?.addEventListener("click", () => loadAdminErrors());
+    $("btn-admin-clear-errors")?.addEventListener("click", async () => {
+      try {
+        await api("/api/admin/errors/clear", { method: "POST" });
+        loadAdminErrors();
+        showToast("Client errors cleared");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+    $("btn-admin-search-users")?.addEventListener("click", () => loadAdminUsers(true));
+    $("admin-users-search")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        loadAdminUsers(true);
+      }
+    });
+    $("btn-admin-users-prev")?.addEventListener("click", () => {
+      if (adminUsersOffset >= ADMIN_USERS_LIMIT) {
+        adminUsersOffset -= ADMIN_USERS_LIMIT;
+        loadAdminUsers(false);
+      }
+    });
+    $("btn-admin-users-next")?.addEventListener("click", () => {
+      adminUsersOffset += ADMIN_USERS_LIMIT;
+      loadAdminUsers(false);
+    });
+
     $("btn-compact-db").addEventListener("click", async () => {
       const box = $("compact-result");
       box.className = "status-box";
@@ -1928,10 +2408,12 @@
     });
 
     $("btn-save-route").addEventListener("click", async () => {
+      const useDiffDest = $("chk-diff-dest-corr")?.checked;
+      const homeCorr = $("sel-home-corr").value;
       const route = {
-        home_corridor: $("sel-home-corr").value,
+        home_corridor: homeCorr,
         home_station: $("sel-home-stat").value,
-        dest_corridor: $("sel-dest-corr").value,
+        dest_corridor: useDiffDest ? $("sel-dest-corr").value : homeCorr,
         dest_station: $("sel-dest-stat").value,
       };
       if (route.home_station === route.dest_station) {
@@ -1995,6 +2477,7 @@
         boarding_proceed: $("pref-proceed").checked,
         cancelled: $("pref-cancelled").checked,
         short_train: $("pref-short").checked,
+        severe_advisory: $("pref-severe-adv").checked,
         delay_threshold_min: Number($("pref-delay-min").value || 3),
         delay_change_step_min: Number($("pref-delay-step").value || 3),
         lead_window_min: Number($("pref-lead-min").value || 90),
@@ -2080,6 +2563,8 @@
       try {
         const res = await api("/api/me", { method: "PUT", body: JSON.stringify({ display_name }) });
         state.me = { ...state.me, user: res.user };
+        syncAdminUI(Boolean(res.user?.is_admin));
+        sendClientTelemetry(true);
         loadSystemTab();
         showToast("Display name saved");
       } catch (err) {
@@ -2111,6 +2596,7 @@
           body: JSON.stringify({ code }),
         });
         state.me = { user: res.user, session_count: 1 };
+        syncAdminUI(Boolean(res.user?.is_admin));
         state.settings = res.settings;
         state.eventsPage = 1;
         state.analyticsLoaded = false;
@@ -2173,6 +2659,7 @@
       try {
         const res = await api("/api/session/reset", { method: "POST" });
         state.me = { user: res.user, session_count: 1 };
+        syncAdminUI(Boolean(res.user?.is_admin));
         state.settings = res.settings;
         state.eventsPage = 1;
         state.analyticsLoaded = false;
@@ -2213,6 +2700,8 @@
       const settings = await api("/api/settings");
       state.catalog = catalog;
       state.me = me;
+      syncAdminUI(Boolean(me?.user?.is_admin));
+      sendClientTelemetry();
       state.settings = settings;
       renderSettings();
     } catch (err) {

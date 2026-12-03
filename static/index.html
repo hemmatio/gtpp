@@ -154,23 +154,30 @@
           <div class="card-header-row">
             <h2>Commute Route</h2>
           </div>
+          <div class="field mb-8">
+            <label for="sel-home-corr">Line</label>
+            <select id="sel-home-corr"></select>
+          </div>
           <div class="grid-2">
-            <div class="field">
-              <label for="sel-home-corr">Home Line</label>
-              <select id="sel-home-corr"></select>
-            </div>
             <div class="field">
               <label for="sel-home-stat">Home Station</label>
               <select id="sel-home-stat"></select>
             </div>
             <div class="field">
-              <label for="sel-dest-corr">Destination Line</label>
-              <select id="sel-dest-corr"></select>
-            </div>
-            <div class="field">
               <label for="sel-dest-stat">Destination Station</label>
               <select id="sel-dest-stat"></select>
             </div>
+          </div>
+          <label class="toggle-item mt-8">
+            <input type="checkbox" id="chk-diff-dest-corr" />
+            <span class="toggle-copy">
+              <span class="toggle-title">Different destination line</span>
+              <span class="toggle-sub">For through-running routes (e.g. LE &harr; LW)</span>
+            </span>
+          </label>
+          <div class="field mt-8 hidden" id="field-dest-corr">
+            <label for="sel-dest-corr">Destination Line</label>
+            <select id="sel-dest-corr"></select>
           </div>
           <div class="card-actions">
             <button type="button" class="btn-primary" id="btn-save-route">Save Route</button>
@@ -228,12 +235,12 @@
                 </select>
               </div>
               <div class="field">
-                <label for="rule-start">Start (24h)</label>
-                <input type="text" id="rule-start" value="06:30" pattern="^([01]\d|2[0-3]):[0-5]\d$" placeholder="06:30" inputmode="numeric" required />
+                <label for="rule-start">Start</label>
+                <input type="time" id="rule-start" value="06:30" required />
               </div>
               <div class="field">
-                <label for="rule-end">End (24h)</label>
-                <input type="text" id="rule-end" value="09:30" pattern="^([01]\d|2[0-3]):[0-5]\d$" placeholder="09:30" inputmode="numeric" required />
+                <label for="rule-end">End</label>
+                <input type="time" id="rule-end" value="09:30" required />
               </div>
             </div>
             <div class="field">
@@ -291,6 +298,13 @@
               <span class="toggle-copy">
                 <span class="toggle-title">Shorter train than scheduled</span>
                 <span class="toggle-sub">Both directions</span>
+              </span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="pref-severe-adv" />
+              <span class="toggle-copy">
+                <span class="toggle-title">Severe service disruption</span>
+                <span class="toggle-sub">At most once per day per advisory</span>
               </span>
             </label>
           </div>
@@ -528,6 +542,7 @@
               <option value="delay_increased">Delay Increased</option>
               <option value="cancelled">Cancelled</option>
               <option value="short_train">Short Train</option>
+              <option value="severe_advisory">Severe Advisory</option>
               <option value="location_change">Location Trigger</option>
             </select>
           </div>
@@ -616,7 +631,7 @@
           <summary class="advanced-summary">
             <div class="advanced-title-wrap">
               <span class="advanced-title">Server Diagnostics &amp; Data</span>
-              <span class="advanced-sub">Poller status, database compaction, and raw CSV exports</span>
+              <span class="advanced-sub">Poller status, diagnostics, and raw CSV exports</span>
             </div>
             <svg class="ico adv-chevron" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg#ico-chevron-down"></use></svg>
           </summary>
@@ -627,16 +642,11 @@
               <div class="stat-row"><span>Live Departures Cached</span><b><span class="skel" style="width:32px">&nbsp;</span></b></div>
               <div class="stat-row"><span>Snapshots Stored</span><b><span class="skel" style="width:146px">&nbsp;</span></b></div>
               <div class="stat-row"><span>Outcomes Stored</span><b><span class="skel" style="width:36px">&nbsp;</span></b></div>
-              <div class="stat-row"><span>Database Size</span><b><span class="skel" style="width:64px">&nbsp;</span></b></div>
             </div>
             <div class="btn-grid-2">
               <button type="button" class="btn-secondary" id="btn-poll-sys">
                 <svg class="ico sm" width="14" height="14" aria-hidden="true"><use href="/static/icons.svg#ico-refresh-cw"></use></svg>
                 <span>Poll Now</span>
-              </button>
-              <button type="button" class="btn-secondary" id="btn-compact-db">
-                <svg class="ico sm" width="14" height="14" aria-hidden="true"><use href="/static/icons.svg#ico-trash-2"></use></svg>
-                <span>Compact DB</span>
               </button>
               <a class="btn-secondary" href="/api/analytics/export?table=snapshots&format=csv">
                 <svg class="ico sm" width="14" height="14" aria-hidden="true"><use href="/static/icons.svg#ico-download"></use></svg>
@@ -647,7 +657,56 @@
                 <span>Outcomes CSV</span>
               </a>
             </div>
+          </div>
+        </details>
+
+        <details id="admin-panel-card" class="card advanced-details hidden">
+          <summary class="advanced-summary">
+            <div class="advanced-title-wrap">
+              <span class="advanced-title">Admin Controls</span>
+              <span class="advanced-sub">Database compaction and saved user profiles</span>
+            </div>
+            <svg class="ico adv-chevron" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg#ico-chevron-down"></use></svg>
+          </summary>
+          <div class="advanced-body">
+            <div id="admin-db-stats" class="stats-list">
+              <div class="stat-row"><span>Database Size</span><b id="admin-db-size">--</b></div>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn-secondary" id="btn-compact-db">
+                <svg class="ico sm" width="14" height="14" aria-hidden="true"><use href="/static/icons.svg#ico-trash-2"></use></svg>
+                <span>Compact DB</span>
+              </button>
+            </div>
             <div id="compact-result" class="status-box hidden"></div>
+            <div class="card-header-row" style="margin-top: 6px;">
+              <h2>Saved User Profiles</h2>
+              <div class="card-head-actions">
+                <span class="pill muted" id="admin-users-count">0</span>
+                <button type="button" class="btn-small secondary" id="btn-admin-load-users">Refresh</button>
+              </div>
+            </div>
+            <div class="field">
+              <div class="input-with-btn">
+                <input type="text" id="admin-users-search" placeholder="Filter by name, ID, or station..." />
+                <button type="button" class="btn-small secondary" id="btn-admin-search-users">Search</button>
+              </div>
+            </div>
+            <div id="admin-users-list" class="admin-users-list"></div>
+            <div id="admin-users-pager" class="events-pager hidden">
+              <button type="button" class="btn-small secondary" id="btn-admin-users-prev">Prev</button>
+              <span id="admin-users-page-info" class="events-page-meta">Page 1</span>
+              <button type="button" class="btn-small secondary" id="btn-admin-users-next">Next</button>
+            </div>
+            <div class="card-header-row" style="margin-top: 10px;">
+              <h2>Client Errors</h2>
+              <div class="card-head-actions">
+                <span class="pill muted" id="admin-errors-count">0</span>
+                <button type="button" class="btn-small secondary" id="btn-admin-load-errors">Refresh</button>
+                <button type="button" class="btn-small danger-ghost" id="btn-admin-clear-errors">Clear</button>
+              </div>
+            </div>
+            <div id="admin-errors-list" class="admin-users-list"></div>
           </div>
         </details>
 

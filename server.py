@@ -14,6 +14,7 @@ from typing import Any
 
 from aiohttp import ClientSession, web
 
+from advisory_ai import build_structured_advisories, pick_corridor_anchors
 from analytics import (
     collect_historical_platforms,
     compute_analytics,
@@ -21,7 +22,14 @@ from analytics import (
     find_nearest_union_trip,
     predict_platform,
 )
-from config import DEFAULT_PORT, STATIC_DIR, TORONTO_TZ, now_toronto, today_service_date
+from config import (
+    CORRIDOR_BUS_ROUTES,
+    DEFAULT_PORT,
+    STATIC_DIR,
+    TORONTO_TZ,
+    now_toronto,
+    today_service_date,
+)
 from db import Database, hash_token
 from gotracker_client import parse_go_datetime
 from poller import TrackerPoller, evaluate_eligibility
@@ -160,6 +168,16 @@ def _is_https(request: web.Request) -> bool:
     return request.secure or proto == "https"
 
 
+def _client_ip(request: web.Request) -> str | None:
+    xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    if xff:
+        return xff[:64]
+    xri = request.headers.get("X-Real-IP", "").strip()
+    if xri:
+        return xri[:64]
+    return (request.remote or "")[:64] or None
+
+
 def _set_session_cookie(resp: web.StreamResponse, raw_token: str, is_https: bool) -> None:
     resp.set_cookie(
         SESSION_COOKIE,
@@ -172,6 +190,15 @@ def _set_session_cookie(resp: web.StreamResponse, raw_token: str, is_https: bool
     )
 
 
+_ADMIN_PROFILE_NAME = "hemmatio"
+
+
+def _is_admin_user(user: dict[str, Any] | None) -> bool:
+    if not user:
+        return False
+    return (user.get("display_name") or "").strip().lower() == _ADMIN_PROFILE_NAME
+
+
 def _public_user_dict(user: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": user["id"],
@@ -179,6 +206,7 @@ def _public_user_dict(user: dict[str, Any]) -> dict[str, Any]:
         "email": user.get("email"),
         "auth_provider": user.get("auth_provider") or "anonymous",
         "created_at": user.get("created_at"),
+        "is_admin": _is_admin_user(user),
     }
 
 
@@ -218,10 +246,30 @@ def _build_live_payload(db: Database, poller: TrackerPoller, user_id: str | None
     d_corr = route.get("dest_corridor", "ST")
     home_msgs = db.get_station_messages(h_corr, h_code)
     dest_msgs = db.get_station_messages(d_corr, d_code)
+    site_codes = {
+        h_code,
+        d_code,
+        *CORRIDOR_BUS_ROUTES.get(h_corr, ()),
+        *CORRIDOR_BUS_ROUTES.get(d_corr, ()),
+    }
+    site_msgs = db.get_site_notices_for_codes(site_codes)
+    anchors = pick_corridor_anchors(catalog)
+    anchor_msgs: list[str] = []
+    for corr in dict.fromkeys((h_corr, d_corr)):
+        ac = anchors.get(corr)
+        if ac and ac not in (h_code, d_code):
+            anchor_msgs.extend(db.get_station_messages(corr, ac))
+
+    cached_adv = db.get_advisory_interpretations(home_msgs + dest_msgs + site_msgs + anchor_msgs)
 
     now = now_toronto()
     hist = collect_historical_platforms(db, days=90)
     for dep in departures:
+        if dep.get("mode") == "bus":
+            dep["eligible_for_alerts"] = False
+            dep["eligible_rule"] = None
+            dep["predicted_platform"] = None
+            continue
         sched_dt = parse_go_datetime(dep.get("scheduled_time"), now)
         dep["eligible_for_alerts"], dep["eligible_rule"] = evaluate_eligibility(
             settings, dep["direction"], sched_dt, now
@@ -253,11 +301,32 @@ def _build_live_payload(db: Database, poller: TrackerPoller, user_id: str | None
             "home_to_dest": home_msgs,
             "dest_to_home": dest_msgs,
         },
+        "advisories_by_dir": {
+            "home_to_dest": build_structured_advisories(
+                site_msgs,
+                cached_adv,
+                {h_corr, d_corr},
+                {h_code, d_code},
+                anchor_messages=anchor_msgs,
+                station_messages=home_msgs,
+                station_name=(stations.get(h_code) or {}).get("name", h_code),
+            ),
+            "dest_to_home": build_structured_advisories(
+                site_msgs,
+                cached_adv,
+                {h_corr, d_corr},
+                {h_code, d_code},
+                anchor_messages=anchor_msgs,
+                station_messages=dest_msgs,
+                station_name=(stations.get(d_code) or {}).get("name", d_code),
+            ),
+        },
         "poller": {
             "last_poll_at": poller.last_poll_at,
             "last_poll_ok": poller.last_poll_ok,
             "last_poll_ms": poller.last_poll_ms,
             "last_error": poller.last_error,
+            "ai_advisories_enabled": poller.advisory_ai.enabled,
         },
     }
 
@@ -347,6 +416,7 @@ async def handle_health(request: web.Request) -> web.Response:
             "poll_ok": poller.last_poll_ok,
             "last_poll_ms": poller.last_poll_ms,
             "last_error": poller.last_error,
+            "ai_advisories_enabled": poller.advisory_ai.enabled,
             "trips_live": len(live),
             **counts,
         }
@@ -372,13 +442,27 @@ async def handle_live(request: web.Request) -> web.Response:
 @routes.get("/api/trip/{trip_number}")
 async def handle_trip_detail(request: web.Request) -> web.Response:
     trip_number = request.match_info["trip_number"]
+    db: Database = request.app["db"]
     poller: TrackerPoller = request.app["poller"]
     try:
         detail = await poller.get_trip_detail_cached(trip_number, max_age_sec=15.0)
         if not detail:
+            catalog, _ = db.get_catalog()
+            detail = db.get_scheduled_rail_trip_detail(
+                trip_number,
+                stations_by_code=(catalog or {}).get("stations", {}),
+            )
+        if not detail:
             return web.json_response({"error": "Trip not found"}, status=404)
         return web.json_response(detail)
     except Exception as exc:
+        catalog, _ = db.get_catalog()
+        fallback = db.get_scheduled_rail_trip_detail(
+            trip_number,
+            stations_by_code=(catalog or {}).get("stations", {}),
+        )
+        if fallback:
+            return web.json_response(fallback)
         return web.json_response({"error": str(exc)}, status=502)
 
 
@@ -387,7 +471,7 @@ async def handle_poll_now(request: web.Request) -> web.Response:
     db: Database = request.app["db"]
     poller: TrackerPoller = request.app["poller"]
     res = await poller.poll_once()
-    payload = _build_live_payload(db, poller, request["user_id"])
+    payload = _build_live_payload(db, poller, request.get("user_id"))
     payload["poll_result"] = res
     return web.json_response(payload)
 
@@ -437,6 +521,7 @@ async def handle_get_me(request: web.Request) -> web.Response:
                     "email": None,
                     "auth_provider": "anonymous",
                     "created_at": None,
+                    "is_admin": False,
                 },
                 "session_count": 0,
                 "counts": {"events_count": 0, "notified_count": 0, "push_subs_count": 0},
@@ -467,7 +552,7 @@ async def handle_session_reset(request: web.Request) -> web.Response:
     db: Database = request.app["db"]
     db.revoke_session(request.cookies.get(SESSION_COOKIE))
     new_user = db.create_user()
-    new_tok = db.create_session(new_user["id"], request.headers.get("User-Agent", ""))
+    new_tok = db.create_session(new_user["id"], request.headers.get("User-Agent", ""), ip=_client_ip(request))
     resp = web.json_response(
         {
             "user": _public_user_dict(new_user),
@@ -528,7 +613,7 @@ async def handle_claim_link(request: web.Request) -> web.Response:
         return web.json_response({"error": "Target profile not found"}, status=404)
 
     db.revoke_session(request.cookies.get(SESSION_COOKIE))
-    new_tok = db.create_session(target_uid, request.headers.get("User-Agent", ""))
+    new_tok = db.create_session(target_uid, request.headers.get("User-Agent", ""), ip=_client_ip(request))
     resp = web.json_response(
         {
             "user": _public_user_dict(target_user),
@@ -728,8 +813,16 @@ async def _handle_location_webhook_impl(request: web.Request) -> web.Response:
         stations = (catalog or {}).get("stations", {})
         h_st = stations.get(route.get("home_station", "AG"))
         d_st = stations.get(route.get("dest_station", "UN"))
-        h_dist = haversine_km(float(lat), float(lng), float(h_st["latitude"]), float(h_st["longitude"])) if h_st else 1e9
-        d_dist = haversine_km(float(lat), float(lng), float(d_st["latitude"]), float(d_st["longitude"])) if d_st else 1e9
+        h_dist = (
+            haversine_km(float(lat), float(lng), float(h_st["latitude"]), float(h_st["longitude"]))
+            if h_st and h_st.get("latitude") is not None and h_st.get("longitude") is not None
+            else 1e9
+        )
+        d_dist = (
+            haversine_km(float(lat), float(lng), float(d_st["latitude"]), float(d_st["longitude"]))
+            if d_st and d_st.get("latitude") is not None and d_st.get("longitude") is not None
+            else 1e9
+        )
         zone = "home" if h_dist <= d_dist else "dest"
 
     if zone == "clear":
@@ -889,11 +982,99 @@ async def handle_predict_platform(request: web.Request) -> web.Response:
 
 @routes.post("/api/system/compact")
 async def handle_system_compact(request: web.Request) -> web.Response:
+    if not _is_admin_user(request.get("user")):
+        return web.json_response({"error": "Forbidden"}, status=403)
     db: Database = request.app["db"]
     poller: TrackerPoller = request.app["poller"]
     async with poller._poll_lock:
         result = db.compact_snapshots(max_age_days=180, vacuum=True)
     return web.json_response({"status": "ok", **result})
+
+
+@routes.get("/api/admin/users")
+async def handle_admin_users(request: web.Request) -> web.Response:
+    if not _is_admin_user(request.get("user")):
+        return web.json_response({"error": "Forbidden"}, status=403)
+    db: Database = request.app["db"]
+    try:
+        limit = max(1, min(int(request.query.get("limit", "50")), 200))
+    except ValueError:
+        limit = 50
+    try:
+        offset = max(0, int(request.query.get("offset", "0")))
+    except ValueError:
+        offset = 0
+    query = request.query.get("q", "")
+    return web.json_response(db.list_user_profiles(limit=limit, offset=offset, query=query))
+
+
+@routes.post("/api/telemetry/client")
+async def handle_telemetry_client(request: web.Request) -> web.Response:
+    db: Database = request.app["db"]
+    thash = request.get("session_token_hash")
+    if not thash:
+        return web.json_response({"status": "ok"})
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "Invalid payload"}, status=400)
+    clean = {
+        "standalone": bool(body.get("standalone")),
+        "notif_permission": str(body.get("notif_permission") or "")[:24],
+        "sw_supported": bool(body.get("sw_supported")),
+        "tz": str(body.get("tz") or "")[:64],
+        "viewport": str(body.get("viewport") or "")[:32],
+        "platform": str(body.get("platform") or "")[:48],
+    }
+    db.update_session_client_info(thash, clean)
+    return web.json_response({"status": "ok"})
+
+
+@routes.post("/api/telemetry/error")
+async def handle_telemetry_error(request: web.Request) -> web.Response:
+    db: Database = request.app["db"]
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "Invalid payload"}, status=400)
+    msg = str(body.get("message") or "").strip()
+    if not msg:
+        return web.json_response({"status": "ignored"})
+    db.record_client_error(
+        user_id=request.get("user_id"),
+        ip=_client_ip(request),
+        user_agent=request.headers.get("User-Agent", ""),
+        kind=str(body.get("kind") or "error"),
+        message=msg,
+        source=str(body.get("source") or ""),
+        stack=str(body.get("stack") or ""),
+    )
+    return web.json_response({"status": "ok"})
+
+
+@routes.get("/api/admin/errors")
+async def handle_admin_errors(request: web.Request) -> web.Response:
+    if not _is_admin_user(request.get("user")):
+        return web.json_response({"error": "Forbidden"}, status=403)
+    db: Database = request.app["db"]
+    try:
+        limit = max(1, min(int(request.query.get("limit", "50")), 200))
+    except ValueError:
+        limit = 50
+    return web.json_response({"errors": db.list_client_errors(limit=limit)})
+
+
+@routes.post("/api/admin/errors/clear")
+async def handle_admin_errors_clear(request: web.Request) -> web.Response:
+    if not _is_admin_user(request.get("user")):
+        return web.json_response({"error": "Forbidden"}, status=403)
+    db: Database = request.app["db"]
+    deleted = db.clear_client_errors()
+    return web.json_response({"status": "ok", "deleted": deleted})
 
 
 @routes.get("/api/analytics/export")
@@ -929,6 +1110,7 @@ _BOT_UA_RE = re.compile(
 )
 _READ_ONLY_UNCOOKIED_PATHS = {
     "/",
+    "/api/me",
     "/api/catalog",
     "/api/live",
     "/api/events",
@@ -949,23 +1131,23 @@ async def session_middleware(request: web.Request, handler):
 
     db: Database = request.app["db"]
     raw_tok = request.cookies.get(SESSION_COOKIE)
-    user = db.resolve_session(raw_tok)
+    client_ip = _client_ip(request)
+    user = db.resolve_session(raw_tok, ip=client_ip)
     new_tok: str | None = None
 
     if user is None:
         ua = request.headers.get("User-Agent", "")
-        is_readonly = request.method == "GET" and (
-            path in _READ_ONLY_UNCOOKIED_PATHS
-            or path.startswith("/api/trip/")
-            or (path == "/api/me" and bool(_BOT_UA_RE.search(ua)))
-        )
+        is_readonly = (
+            request.method == "GET"
+            and (path in _READ_ONLY_UNCOOKIED_PATHS or path.startswith("/api/trip/"))
+        ) or (request.method == "POST" and path in ("/api/poll", "/api/telemetry/client", "/api/telemetry/error"))
         if is_readonly:
             request["user"] = None
             request["user_id"] = None
             return await handler(request)
 
         user = db.claim_legacy_or_create_user()
-        new_tok = db.create_session(user["id"], ua)
+        new_tok = db.create_session(user["id"], ua, ip=client_ip)
 
     request["user"] = user
     request["user_id"] = user["id"]

@@ -1,4 +1,4 @@
-const CACHE_NAME = "gotracker-pp-v25";
+const CACHE_NAME = "gotracker-pp-v49";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",
