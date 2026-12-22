@@ -1,4 +1,20 @@
-const CACHE_NAME = "gotracker-pp-v49";
+const CACHE_NAME = "gotracker-pp-v53";
+const ICON_ASSETS = new Set([
+  "/static/icon-192.png",
+  "/static/icon-512.png",
+  "/static/apple-touch-icon.png"
+]);
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",
@@ -48,6 +64,21 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) {
     return;
   }
+  if (ICON_ASSETS.has(url.pathname)) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => {
+        if (cached) return cached;
+        return fetch(event.request).then((resp) => {
+          if (resp && resp.status === 200) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          }
+          return resp;
+        });
+      })
+    );
+    return;
+  }
   event.respondWith(
     fetch(event.request, { cache: "no-store" })
       .then((resp) => {
@@ -62,27 +93,74 @@ self.addEventListener("fetch", (event) => {
 });
 
 self.addEventListener("push", (event) => {
-  let payload = {
-    title: "GOTracker++ Alert",
-    body: "Train status updated.",
-    tag: "gotracker",
-    url: "/"
-  };
-  if (event.data) {
-    try {
-      payload = Object.assign(payload, event.data.json());
-    } catch (_) {
-      payload.body = event.data.text();
-    }
-  }
   event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      tag: payload.tag || "gotracker",
-      icon: "/static/icon-192.png",
-      badge: "/static/icon-192.png",
-      data: { url: payload.url || "/" }
-    })
+    (async () => {
+      try {
+        let raw = {};
+        if (event.data) {
+          try {
+            raw = event.data.json() || {};
+          } catch (_) {
+            raw = { body: event.data.text() };
+          }
+        }
+        const notif = (raw && typeof raw.notification === "object" && raw.notification) ? raw.notification : {};
+        const title = notif.title || raw.title || "GOTracker++ Alert";
+        const body = notif.body || raw.body || "Train status updated.";
+        const tag = notif.tag || raw.tag || "gotracker";
+        const url = notif.navigate || raw.url || "/";
+        const data = Object.assign({}, notif.data || raw.data || {}, { url });
+        await self.registration.showNotification(title, {
+          body,
+          tag,
+          icon: "/static/icon-192.png",
+          badge: "/static/icon-192.png",
+          data
+        });
+      } catch (_) {
+        await self.registration.showNotification("GOTracker++ Alert", {
+          body: "Train status updated.",
+          tag: "gotracker",
+          icon: "/static/icon-192.png",
+          badge: "/static/icon-192.png",
+          data: { url: "/" }
+        });
+      }
+    })()
+  );
+});
+
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        let applicationServerKey =
+          event.oldSubscription &&
+          event.oldSubscription.options &&
+          event.oldSubscription.options.applicationServerKey;
+        if (!applicationServerKey) {
+          const resp = await fetch("/api/push/vapid-public-key", { credentials: "include" });
+          if (!resp.ok) return;
+          const json = await resp.json();
+          if (!json || !json.publicKey) return;
+          applicationServerKey = urlBase64ToUint8Array(json.publicKey);
+        }
+        const newSub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey
+        });
+        await fetch("/api/push/subscribe", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            Object.assign({}, newSub.toJSON(), {
+              replaced_endpoint: (event.oldSubscription && event.oldSubscription.endpoint) || null
+            })
+          )
+        });
+      } catch (_) {}
+    })()
   );
 });
 

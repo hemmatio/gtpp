@@ -75,6 +75,11 @@
       <button type="button" class="btn-small secondary" id="btn-conn-retry">Retry</button>
     </div>
 
+    <div id="push-banner" class="conn-banner warn hidden" role="status" aria-live="polite">
+      <span class="conn-msg" id="push-banner-text">Push alerts were disconnected on this device</span>
+      <button type="button" class="btn-small" id="btn-push-reconnect">Re-enable</button>
+    </div>
+
     <main class="main-content">
       <!-- BOARD TAB -->
       <section id="tab-board" class="tab-panel active">
@@ -314,21 +319,21 @@
                 <label for="pref-delay-min">Delay threshold (min)</label>
                 <span class="setting-sub">Notify once a train is at least this late (0 disables)</span>
               </div>
-              <div class="field compact-num"><input type="number" id="pref-delay-min" min="0" max="60" /></div>
+              <div class="field compact-num"><input type="number" id="pref-delay-min" min="0" max="60" step="1" inputmode="numeric" /></div>
             </div>
             <div class="setting-row">
               <div class="setting-copy">
                 <label for="pref-delay-step">Re-alert step (min)</label>
                 <span class="setting-sub">Send another update when delay grows by this amount</span>
               </div>
-              <div class="field compact-num"><input type="number" id="pref-delay-step" min="1" max="30" /></div>
+              <div class="field compact-num"><input type="number" id="pref-delay-step" min="1" max="30" step="1" inputmode="numeric" /></div>
             </div>
             <div class="setting-row">
               <div class="setting-copy">
                 <label for="pref-lead-min">Watch window (min)</label>
                 <span class="setting-sub">How early before scheduled departure to watch trips</span>
               </div>
-              <div class="field compact-num"><input type="number" id="pref-lead-min" min="15" max="240" /></div>
+              <div class="field compact-num"><input type="number" id="pref-lead-min" min="15" max="240" step="1" inputmode="numeric" /></div>
             </div>
           </div>
           <div class="card-actions">
@@ -372,7 +377,7 @@
               </div>
               <div class="field mb-0">
                 <label for="chan-ntfy-server">ntfy Server</label>
-                <input type="text" id="chan-ntfy-server" value="https://ntfy.sh" />
+                <input type="url" id="chan-ntfy-server" value="https://ntfy.sh" placeholder="https://ntfy.sh" />
               </div>
             </div>
 
@@ -433,9 +438,9 @@
               <select id="pred-trip"></select>
             </div>
             <div class="field">
-              <label for="pred-time">Find Nearest Time (24h)</label>
+              <label for="pred-time">Find Nearest Time</label>
               <div class="input-with-btn">
-                <input type="text" id="pred-time" placeholder="14:30" pattern="^([01]\d|2[0-3]):[0-5]\d$" inputmode="numeric" maxlength="5" />
+                <input type="time" id="pred-time" />
                 <button type="button" class="btn-small" id="btn-pred-snap">Find</button>
               </div>
             </div>
@@ -603,7 +608,7 @@
             <div class="field mb-0 mt-8">
               <label for="claim-code-input">Enter Code from Another Device</label>
               <div class="input-with-btn">
-                <input type="text" id="claim-code-input" maxlength="10" placeholder="ABC234" class="upper-input" />
+                <input type="text" id="claim-code-input" maxlength="10" placeholder="ABC234" class="upper-input" autocomplete="off" autocapitalize="characters" spellcheck="false" />
                 <button type="button" class="btn-small" id="btn-claim-link-code">Link Device</button>
               </div>
             </div>

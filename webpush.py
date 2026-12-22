@@ -263,10 +263,22 @@ async def dispatch_notification(
         else:
             wp_ok = 0
             wp_err = []
+            app_origin = vapid.subject.rstrip("/") if vapid.subject.startswith("http") else "https://gtpp.omidhemmati.com"
+            tag = data_dict.get("tag", "gotracker")
             payload = {
+                "web_push": 8030,
+                "notification": {
+                    "title": title,
+                    "body": body,
+                    "tag": tag,
+                    "navigate": f"{app_origin}/",
+                    "silent": False,
+                    "data": data_dict,
+                },
+                # Top-level legacy mirrors for older cached sw.js / non-declarative clients
                 "title": title,
                 "body": body,
-                "tag": data_dict.get("tag", "gotracker"),
+                "tag": tag,
                 "url": "/",
                 "data": data_dict,
             }

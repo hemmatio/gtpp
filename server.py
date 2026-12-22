@@ -263,7 +263,8 @@ def _build_live_payload(db: Database, poller: TrackerPoller, user_id: str | None
     cached_adv = db.get_advisory_interpretations(home_msgs + dest_msgs + site_msgs + anchor_msgs)
 
     now = now_toronto()
-    hist = collect_historical_platforms(db, days=90)
+    svc_date = today_service_date(now)
+    hist = collect_historical_platforms(db, days=90, target_date=svc_date)
     for dep in departures:
         if dep.get("mode") == "bus":
             dep["eligible_for_alerts"] = False
@@ -284,6 +285,7 @@ def _build_live_payload(db: Database, poller: TrackerPoller, user_id: str | None
                 scheduled_time=dep.get("scheduled_time"),
                 sch_track=dep.get("sch_track", ""),
                 hist_cache=hist,
+                service_date=svc_date,
             )
         else:
             dep["predicted_platform"] = None
@@ -665,8 +667,14 @@ async def handle_push_subscribe(request: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"error": "Invalid subscription object"}, status=400)
 
+    raw_replaced = data.get("replaced_endpoint") if isinstance(data, dict) else None
+    replaced_endpoint = raw_replaced.strip() if isinstance(raw_replaced, str) else ""
+
     ua = request.headers.get("User-Agent", "")
-    db.save_push_subscription(request["user_id"], endpoint, p256dh, auth, ua)
+    user_id = request["user_id"]
+    db.save_push_subscription(user_id, endpoint, p256dh, auth, ua)
+    if replaced_endpoint and replaced_endpoint != endpoint:
+        db.delete_push_subscription(replaced_endpoint, user_id=user_id)
     return web.json_response({"status": "subscribed"})
 
 
@@ -966,6 +974,7 @@ async def handle_predict_platform(request: web.Request) -> web.Response:
         origin_code="UN",
         scheduled_time=matched["dep_time"] if matched else time_str,
         sch_track=sch_track,
+        service_date=today_service_date(),
     )
     return web.json_response(
         {

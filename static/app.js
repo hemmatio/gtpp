@@ -23,10 +23,45 @@
     eventsPage: 1,
     eventsTotalPages: 1,
     eventsReqSeq: 0,
+    syncedPushEndpoint: null,
+    pushSyncInFlight: false,
+    lastPushCheck: 0,
   };
 
   const EVENTS_PAGE_SIZE = 20;
   const DAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const PUSH_OPTED_OUT_KEY = "gtpp_push_opted_out";
+  const PUSH_ENDPOINT_KEY = "gtpp_push_endpoint";
+
+  function lsGet(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function lsSet(key, val) {
+    try {
+      localStorage.setItem(key, val);
+    } catch (_) {}
+  }
+
+  function lsRemove(key) {
+    try {
+      localStorage.removeItem(key);
+    } catch (_) {}
+  }
+
+  function setPushBannerVisible(show, message) {
+    const el = $("push-banner");
+    if (!el) return;
+    if (message) {
+      const msgEl = $("push-banner-text");
+      if (msgEl) msgEl.textContent = message;
+    }
+    el.classList.toggle("hidden", !show);
+  }
 
   function predictorSkeletonHtml() {
     const row = `<div class="cand-row"><b><span class="skel" style="width:56px">&nbsp;</span></b><div class="cand-bar"><div class="skel skel-bar"></div></div><span><span class="skel" style="width:56px">&nbsp;</span></span></div>`;
@@ -254,12 +289,14 @@
 
   function nowTorontoHHMM() {
     try {
-      return new Intl.DateTimeFormat("en-CA", {
+      const formatted = new Intl.DateTimeFormat("en-CA", {
         timeZone: "America/Toronto",
         hour: "2-digit",
         minute: "2-digit",
         hour12: false,
+        hourCycle: "h23",
       }).format(new Date());
+      return formatted.replace(/^24:/, "00:");
     } catch (_) {
       const d = new Date();
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -593,8 +630,12 @@
           platHtml = `<div class="plat-badge assigned">Plat ${escapeHtml(d.platform)}</div>`;
         }
       } else if (pred && pred.platform) {
+        const isLowConf = Boolean(pred.low_confidence) || (pred.confidence_pct || 0) < 50;
+        const badgeCls = isLowConf ? "plat-badge predicted low-conf" : "plat-badge predicted";
+        const titleParts = [pred.source_label || "Estimated platform"];
+        if (pred.warning) titleParts.push(pred.warning);
         platHtml = `
-          <div class="plat-badge predicted" title="${escapeHtml(pred.source_label || "Estimated platform")}">
+          <div class="${badgeCls}" title="${escapeHtml(titleParts.join(" — "))}">
             <span class="plat-est-main">Est. ${escapeHtml(pred.platform)}</span>
             <span class="plat-est-sub">${pred.confidence_pct}%</span>
           </div>`;
@@ -675,6 +716,7 @@
         pl: item.d.platform,
         pr: item.d.predicted_platform?.platform || null,
         prc: item.d.predicted_platform?.confidence_pct || null,
+        prw: item.d.predicted_platform?.warning || null,
         st: item.d.info_status,
         dl: item.d.delay_sec,
         c: item.d.coach_count,
@@ -830,6 +872,8 @@
 
   function predictionBasisPhrase(p, tripNum, corridor) {
     const n = p.sample_days || 0;
+    const dayType = p.day_type === "weekend" ? "weekend" : p.day_type === "weekday" ? "weekday" : "";
+    const otherDayType = dayType === "weekend" ? "weekday" : dayType === "weekday" ? "weekend" : "";
     const schedMatch =
       p.scheduled_track &&
       p.platform &&
@@ -841,13 +885,22 @@
     const schedSuffix = schedMatch ? " and today's schedule" : "";
     if (p.source === "exact_trip") {
       const numTxt = tripNum ? ` of train #${tripNum}` : "";
-      return `${n} past run${n === 1 ? "" : "s"}${numTxt}${schedSuffix}`;
+      if (p.cross_day_fallback && otherDayType) {
+        return `${n} past ${otherDayType} run${n === 1 ? "" : "s"}${numTxt} (no ${dayType} history yet)${schedSuffix}`;
+      }
+      const dtPrefix = dayType ? `${dayType} ` : "";
+      return `${n} past ${dtPrefix}run${n === 1 ? "" : "s"}${numTxt}${schedSuffix}`;
     }
     if (p.source === "corridor_time") {
-      return `${n} nearby ${corridor || "line"} departure${n === 1 ? "" : "s"}${schedSuffix}`;
+      const dtPrefix = dayType ? `${dayType} ` : "";
+      return `${n} nearby ${corridor || "line"} ${dtPrefix}departure${n === 1 ? "" : "s"}${schedSuffix}`;
     }
     if (p.source === "corridor") {
-      return `${n} ${corridor || "line"} departure${n === 1 ? "" : "s"}${schedSuffix}`;
+      if (p.cross_day_fallback && otherDayType) {
+        return `${n} ${corridor || "line"} ${otherDayType} departure${n === 1 ? "" : "s"} (no ${dayType} history yet)${schedSuffix}`;
+      }
+      const dtPrefix = dayType ? `${dayType} ` : "";
+      return `${n} ${corridor || "line"} ${dtPrefix}departure${n === 1 ? "" : "s"}${schedSuffix}`;
     }
     if (p.source === "schedule_hint") {
       return "today's scheduled track (no past runs yet)";
@@ -1236,31 +1289,106 @@
     return Uint8Array.from([...rawData].map((char) => char.charCodeAt(0)));
   }
 
+  async function syncAndRecoverWebPush({ allowSilentResub = true } = {}) {
+    if (state.pushSyncInFlight) return undefined;
+    if (!window.isSecureContext || !("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+      setPushBannerVisible(false);
+      return null;
+    }
+    state.pushSyncInFlight = true;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        setPushBannerVisible(false);
+        lsRemove(PUSH_OPTED_OUT_KEY);
+        if (state.syncedPushEndpoint !== sub.endpoint) {
+          const prevEp = lsGet(PUSH_ENDPOINT_KEY);
+          try {
+            await api("/api/push/subscribe", {
+              method: "POST",
+              body: JSON.stringify({
+                ...sub.toJSON(),
+                replaced_endpoint: prevEp && prevEp !== sub.endpoint ? prevEp : null,
+              }),
+            });
+            lsSet(PUSH_ENDPOINT_KEY, sub.endpoint);
+            state.syncedPushEndpoint = sub.endpoint;
+          } catch (_) {}
+        }
+        return sub;
+      }
+
+      const optedOut = lsGet(PUSH_OPTED_OUT_KEY) === "1";
+      if (Notification.permission === "granted" && !optedOut) {
+        if (allowSilentResub) {
+          try {
+            const { publicKey } = await api("/api/push/vapid-public-key");
+            const newSub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(publicKey),
+            });
+            const prevEp = lsGet(PUSH_ENDPOINT_KEY);
+            await api("/api/push/subscribe", {
+              method: "POST",
+              body: JSON.stringify({
+                ...newSub.toJSON(),
+                replaced_endpoint: prevEp && prevEp !== newSub.endpoint ? prevEp : null,
+              }),
+            });
+            lsSet(PUSH_ENDPOINT_KEY, newSub.endpoint);
+            state.syncedPushEndpoint = newSub.endpoint;
+            setPushBannerVisible(false);
+            showToast("Push notifications restored", "info");
+            return newSub;
+          } catch (_) {
+            setPushBannerVisible(true, "Push alerts were disconnected on this device");
+            return null;
+          }
+        }
+        setPushBannerVisible(true, "Push alerts were disconnected on this device");
+        return null;
+      }
+
+      setPushBannerVisible(false);
+      return null;
+    } finally {
+      state.pushSyncInFlight = false;
+    }
+  }
+
   async function updateWebPushUI() {
     const msgEl = $("webpush-status-msg");
     const subBtn = $("btn-webpush-sub");
     const unsubBtn = $("btn-webpush-unsub");
 
     if (!window.isSecureContext) {
+      setPushBannerVisible(false);
       msgEl.innerHTML = `${svgIcon("triangle-alert", "sm ico-warn")} Web Push requires <b>HTTPS</b>. Use <b>ntfy.sh</b> under Backup Channels over HTTP.`;
       subBtn.disabled = true;
       return;
     }
     if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+      setPushBannerVisible(false);
       msgEl.innerHTML = `${svgIcon("info", "sm ico-info")} On iPhone/iPad, tap <b>Share &rarr; Add to Home Screen</b> first, then open the installed app to enable Web Push.`;
       subBtn.disabled = true;
       return;
     }
 
     try {
-      const reg = await navigator.serviceWorker.ready;
-      const existing = await reg.pushManager.getSubscription();
-      if (existing) {
+      const result = await syncAndRecoverWebPush({ allowSilentResub: true });
+      if (result === undefined) return;
+      if (result) {
         msgEl.innerHTML = `${svgIcon("circle-check", "sm ico-ok")} Web Push enabled on this device.`;
         subBtn.classList.add("hidden");
         unsubBtn.classList.remove("hidden");
       } else {
-        msgEl.textContent = `Ready (permission: ${Notification.permission}). Tap below to enable alerts.`;
+        const optedOut = lsGet(PUSH_OPTED_OUT_KEY) === "1";
+        if (Notification.permission === "granted" && !optedOut) {
+          msgEl.textContent = "Push subscription was dropped by your browser (permission: granted). Tap below to re-enable.";
+        } else {
+          msgEl.textContent = `Ready (permission: ${Notification.permission}). Tap below to enable alerts.`;
+        }
         subBtn.disabled = false;
         subBtn.classList.remove("hidden");
         unsubBtn.classList.add("hidden");
@@ -1283,7 +1411,18 @@
         userVisibleOnly: true,
         applicationServerKey: urlBase64ToUint8Array(publicKey),
       });
-      await api("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub.toJSON()) });
+      const prevEp = lsGet(PUSH_ENDPOINT_KEY);
+      await api("/api/push/subscribe", {
+        method: "POST",
+        body: JSON.stringify({
+          ...sub.toJSON(),
+          replaced_endpoint: prevEp && prevEp !== sub.endpoint ? prevEp : null,
+        }),
+      });
+      lsRemove(PUSH_OPTED_OUT_KEY);
+      lsSet(PUSH_ENDPOINT_KEY, sub.endpoint);
+      state.syncedPushEndpoint = sub.endpoint;
+      setPushBannerVisible(false);
       updateWebPushUI();
       showToast("Web Push enabled");
     } catch (err) {
@@ -1303,6 +1442,10 @@
         });
         await sub.unsubscribe();
       }
+      lsSet(PUSH_OPTED_OUT_KEY, "1");
+      lsRemove(PUSH_ENDPOINT_KEY);
+      state.syncedPushEndpoint = null;
+      setPushBannerVisible(false);
       updateWebPushUI();
       showToast("Web Push disabled");
     } catch (err) {
@@ -1352,12 +1495,11 @@
       loadPrediction({ trip_number: $("pred-trip").value });
     });
     const runSnap = () => {
-      const val = $("pred-time").value.trim();
-      if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(val)) {
-        showToast("Enter time in 24h HH:MM format", "err");
+      const norm = normalizeTimeInput($("pred-time").value, "");
+      if (!norm) {
+        showToast("Select a valid time", "err");
         return;
       }
-      const norm = val.length === 4 ? "0" + val : val;
       $("pred-time").value = norm;
       loadPrediction({ time: norm });
     };
@@ -1448,8 +1590,13 @@
         ? `<span class="${tier.cls}">${tier.label} &middot; ${p.confidence_pct || 0}%</span>`
         : "";
 
+      const warnBanner = p.warning
+        ? `<div class="pill warn mb-8">${svgIcon("triangle-alert", "sm")}<span>${escapeHtml(p.warning)}</span></div>`
+        : "";
+
       box.innerHTML = `
         ${snapNote}
+        ${warnBanner}
         <div class="pred-hero">
           <div>
             <div class="endpoint-label">Most likely track</div>
@@ -2303,9 +2450,14 @@
           document.addEventListener("visibilitychange", () => {
             if (document.visibilityState !== "visible") return;
             const now = Date.now();
-            if (now - lastSwCheck < 30000) return;
-            lastSwCheck = now;
-            reg.update().catch(() => {});
+            if (now - lastSwCheck >= 30000) {
+              lastSwCheck = now;
+              reg.update().catch(() => {});
+            }
+            if (now - state.lastPushCheck >= 30000) {
+              state.lastPushCheck = now;
+              updateWebPushUI();
+            }
           });
         })
         .catch(() => {});
@@ -2538,6 +2690,7 @@
 
     $("btn-webpush-sub").addEventListener("click", subscribeWebPush);
     $("btn-webpush-unsub").addEventListener("click", unsubscribeWebPush);
+    $("btn-push-reconnect")?.addEventListener("click", subscribeWebPush);
 
     ["btn-loc-home", "btn-loc-dest", "btn-loc-clear"].forEach((id) => {
       $(id).addEventListener("click", async () => {
@@ -2667,6 +2820,10 @@
         state.predLoaded = false;
         state.predictorInited = false;
         state.systemLoaded = false;
+        lsSet(PUSH_OPTED_OUT_KEY, "1");
+        lsRemove(PUSH_ENDPOINT_KEY);
+        state.syncedPushEndpoint = null;
+        setPushBannerVisible(false);
         $("link-code-display").classList.add("hidden");
         renderSettings();
         await refreshLive();

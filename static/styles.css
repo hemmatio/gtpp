@@ -970,6 +970,12 @@ body {
   margin-top: 1px;
 }
 
+.plat-badge.predicted.low-conf {
+  background: rgba(245, 185, 11, 0.08);
+  border-color: rgba(245, 185, 11, 0.36);
+  color: #fcd34d;
+}
+
 .plat-badge.proceed {
   background: var(--go-green);
   border-color: var(--go-bright);
@@ -1115,7 +1121,10 @@ body {
     grid-template-columns: 1fr;
   }
   .grid-3 {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .grid-3 > :first-child {
+    grid-column: 1 / -1;
   }
 }
 
